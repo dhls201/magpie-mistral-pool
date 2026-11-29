@@ -440,7 +440,7 @@ test('ACP mutex recovers when a queued request aborts while waiting for the lock
     // Queue a third request while res2 stream is still holding the lock, then abort it.
     const abortCtl = new AbortController()
     const queued = acp.fetch('https://api.mistral.ai/v1/chat/completions', {
-      ...request({ session: 'mutex-1', payload: payload() }),
+      ...request({ session: 'mutex-1', payload: payload({ tools: [tool] }) }),
       signal: abortCtl.signal,
     })
     setTimeout(() => abortCtl.abort(new DOMException('cancelled waiter', 'AbortError')), 20)
@@ -452,7 +452,7 @@ test('ACP mutex recovers when a queued request aborts while waiting for the lock
     // A subsequent request on the same session must acquire the lock immediately and succeed.
     const res4 = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
       session: 'mutex-1',
-      payload: payload({ messages: [{ role: 'user', content: 'after abort' }] }),
+      payload: payload({ messages: [{ role: 'user', content: 'after abort' }], tools: [tool] }),
     }))
     assert.equal(res4.status, 200)
     assert.match(await res4.text(), /ok:turn=/)
@@ -871,5 +871,101 @@ test('pruneSessionsDir skips a locked entry and keeps pruning the rest', async (
     assert.ok(!existsSync(join(dir, 'b2')))
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('cumulative session usage is reported as a per-turn delta across turns', async () => {
+  const acp = bridge()
+  try {
+    const seen = []
+    for (const step of ['step one', 'step two', 'step three']) {
+      const res = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+        session: 'cum-delta-1',
+        payload: payload({ messages: [{ role: 'user', content: `TRIGGER_CUMULATIVE ${step}` }], stream: false }),
+      }))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      seen.push(body.usage.prompt_tokens)
+    }
+    assert.deepEqual(seen, [40000, 40000, 40000])
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('a single long turn reports only its incremental usage across parks', async () => {
+  const acp = bridge({ relayAfterMs: 30_000 })
+  try {
+    const tool = {
+      type: 'function',
+      function: {
+        name: 'read',
+        description: 'Read a file',
+        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+      },
+    }
+    const first = payload({ messages: [{ role: 'user', content: 'TRIGGER_CUMULATIVE CUMULATIVE_TOOL' }], tools: [tool], stream: false })
+    const res1 = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({ session: 'cum-tool-1', payload: first }))
+    const body1 = await res1.json()
+    assert.equal(body1.choices[0].finish_reason, 'tool_calls')
+    assert.equal(body1.usage.prompt_tokens, 40000)
+    const id = body1.choices[0].message.tool_calls?.[0]?.id
+    assert.ok(id, JSON.stringify(body1))
+
+    const second = payload({
+      messages: [
+        { role: 'user', content: 'TRIGGER_CUMULATIVE CUMULATIVE_TOOL' },
+        { role: 'assistant', content: null, tool_calls: [{ id, type: 'function', function: { name: 'read', arguments: '{"path":"cum.txt"}' } }] },
+        { role: 'tool', tool_call_id: id, content: 'CUM RESULT' },
+      ],
+      tools: [tool],
+      stream: false,
+    })
+    const res2 = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({ session: 'cum-tool-1', payload: second }))
+    const body2 = await res2.json()
+    assert.equal(body2.choices[0].finish_reason, 'stop')
+    assert.equal(body2.usage.prompt_tokens, 20000)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('a compact request (tools: []) runs on its own lane and keeps the main child warm', async () => {
+  const acp = bridge()
+  try {
+    const tool = {
+      type: 'function',
+      function: {
+        name: 'read',
+        description: 'Read a file',
+        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+      },
+    }
+    const main1 = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'lane-1',
+      payload: payload({ messages: [{ role: 'user', content: 'main turn one' }], tools: [tool] }),
+    }))
+    assert.match(await main1.text(), /ok:turn=1/)
+
+    const compact = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'lane-1',
+      payload: payload({
+        messages: [
+          { role: 'system', content: 'You are a compaction engine. Summarize the transcript.' },
+          { role: 'user', content: 'summarize now' },
+        ],
+        tools: [],
+      }),
+    }))
+    assert.equal(compact.status, 200)
+
+    const main2 = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'lane-1',
+      payload: payload({ messages: [{ role: 'user', content: 'main turn two' }], tools: [tool] }),
+    }))
+    assert.match(await main2.text(), /ok:turn=2/)
+    assert.equal(acp.stats.conversations, 2)
+  } finally {
+    await acp.dispose()
   }
 })

@@ -15,6 +15,7 @@ let promptSeq = 0
 let requestSeq = 1
 let slowSeq = 0
 let cancelled = false
+const cumulative = { input: 0, output: 0, cached: 0, steps: 0 }
 const pending = new Map()
 
 function send(value) {
@@ -23,6 +24,23 @@ function send(value) {
 
 function notify(method, params) {
   send({ method, params })
+}
+
+function notifyUsage(contextTokens) {
+  notify('session/update', {
+    sessionId: 'fake-session',
+    update: {
+      sessionUpdate: 'usage_update',
+      used: contextTokens,
+      size: 1_048_576,
+      _meta: {
+        promptTokens: cumulative.input,
+        completionTokens: cumulative.output,
+        cachedTokens: cumulative.cached,
+        steps: cumulative.steps,
+      },
+    },
+  })
 }
 
 function request(method, params) {
@@ -160,6 +178,43 @@ async function prompt(rpcId, params) {
       },
     })
     send({ id: rpcId, result: { stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 15, cachedReadTokens: 20 } } })
+    return
+  }
+
+  if (text.includes('TRIGGER_CUMULATIVE')) {
+    // Mimic vibe-acp: _meta.promptTokens/cachedTokens and PromptResponse.usage
+    // are session-lifetime cumulative totals, `used` is the live context size.
+    cumulative.input += 40000
+    cumulative.output += 1000
+    cumulative.cached += 35000
+    cumulative.steps += 1
+    notifyUsage(40000)
+    if (text.includes('CUMULATIVE_TOOL')) {
+      const result = await mcpCall('read', { path: 'cum.txt' })
+      const value = result?.content?.[0]?.text ?? ''
+      cumulative.input += 20000
+      cumulative.output += 500
+      cumulative.cached += 18000
+      cumulative.steps += 1
+      notifyUsage(30000)
+      notify('session/update', {
+        sessionId: 'fake-session',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `cum-tool:${value}` } },
+      })
+      send({
+        id: rpcId,
+        result: { stopReason: 'end_turn', usage: { inputTokens: cumulative.input, outputTokens: cumulative.output, cachedReadTokens: cumulative.cached } },
+      })
+      return
+    }
+    notify('session/update', {
+      sessionId: 'fake-session',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `cum:turn=${turn}` } },
+    })
+    send({
+      id: rpcId,
+      result: { stopReason: 'end_turn', usage: { inputTokens: cumulative.input, outputTokens: cumulative.output, cachedReadTokens: cumulative.cached } },
+    })
     return
   }
 

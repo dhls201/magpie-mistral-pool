@@ -158,6 +158,8 @@ class Turn {
     this.settled = false
     this.produced = false
     this.usage = undefined
+    this.contextTokens = undefined
+    this.steps = undefined
     this.aborted = false
   }
 
@@ -178,12 +180,17 @@ class Turn {
     const kind = update.sessionUpdate
     if (kind === 'usage_update') {
       const meta = update._meta && typeof update._meta === 'object' ? update._meta : {}
+      const used = Number(update.used)
+      if (Number.isFinite(used) && used >= 0) this.contextTokens = used
       if (typeof meta.promptTokens === 'number' || typeof meta.completionTokens === 'number') {
         this.usage = {
           inputTokens: Math.max(Number(this.usage?.inputTokens ?? 0), Number(meta.promptTokens ?? 0)),
           outputTokens: Math.max(Number(this.usage?.outputTokens ?? 0), Number(meta.completionTokens ?? 0)),
           cachedReadTokens: Math.max(Number(this.usage?.cachedReadTokens ?? 0), Number(meta.cachedTokens ?? 0)),
         }
+      }
+      if (typeof meta.steps === 'number' && Number.isFinite(meta.steps)) {
+        this.steps = Math.max(this.steps ?? 0, meta.steps)
       }
       return
     }
@@ -237,6 +244,7 @@ class Conversation {
     this.tools = []
     this.turn = undefined
     this.activePrompt = undefined
+    this.reportedUsage = { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, steps: -1 }
     this.generation = 0
     this.lastUsed = Date.now()
     this.alive = false
@@ -410,7 +418,7 @@ export class AcpBridge {
     const spec = resolveModelSpec(model)
     const effort = resolveEffort(request.effort, spec.thinkingLevels)
     const split = splitSystem(request.messages)
-    const key = this.#conversationKey(headers, split.system, split.messages)
+    const key = this.#conversationKey(headers, split.system, split.messages, request.tools)
     const release = await this.#acquire(key, signal)
     let conv
     try {
@@ -501,11 +509,61 @@ export class AcpBridge {
     }
   }
 
-  #conversationKey(headers, system, messages) {
+  #conversationKey(headers, system, messages, tools) {
     const session = headers.get('x-session-id') || headers.get('x-affinity')
-    if (session) return `s:${session}`
+    const lane = Array.isArray(tools) && tools.length > 0 ? 'tools' : 'plain'
+    if (session) return `s:${session}:${lane}`
     const firstUser = messages.find((message) => message?.role === 'user')
-    return `h:${createHash('sha256').update(`${system}\n${textOf(firstUser?.content)}`).digest('hex').slice(0, 24)}`
+    return `h:${createHash('sha256').update(`${system}\n${textOf(firstUser?.content)}`).digest('hex').slice(0, 24)}:${lane}`
+  }
+
+  // vibe-acp reports session-lifetime cumulative token totals in `_meta` and
+  // `PromptResponse.usage`, but the OpenAI contract needs the tokens spent by
+  // this single request. Convert the cumulative snapshot into a per-turn
+  // delta against the conversation baseline (reset with the child) while
+  // staying compatible with non-cumulative/fixed mock reporters.
+  #takeTurnUsage(conv, turn, rawUsage) {
+    const prev = conv.reportedUsage
+    const source = rawUsage ?? turn?.usage
+    const norm = {
+      inputTokens: Number(source?.inputTokens ?? source?.promptTokens ?? 0) || 0,
+      outputTokens: Number(source?.outputTokens ?? source?.completionTokens ?? 0) || 0,
+      cachedReadTokens: Number(source?.cachedReadTokens ?? source?.cachedTokens ?? 0) || 0,
+    }
+    const steps = typeof turn?.steps === 'number'
+      ? turn.steps
+      : (typeof source?.steps === 'number' ? source.steps : undefined)
+    if (norm.inputTokens === 0 && norm.outputTokens === 0 && norm.cachedReadTokens === 0) {
+      if (typeof turn?.contextTokens === 'number' && turn.contextTokens > 0) {
+        return { inputTokens: turn.contextTokens, outputTokens: 0, cachedReadTokens: 0 }
+      }
+      return undefined
+    }
+    const nonMonotonic = norm.inputTokens < prev.inputTokens
+      || norm.outputTokens < prev.outputTokens
+      || norm.cachedReadTokens < prev.cachedReadTokens
+    if (nonMonotonic) {
+      conv.reportedUsage = { ...norm, steps: typeof steps === 'number' ? steps : prev.steps }
+      return norm
+    }
+    const stepSignal = typeof steps === 'number'
+      && typeof prev.steps === 'number'
+      && prev.steps >= 0
+      && steps > prev.steps
+    const increased = norm.inputTokens > prev.inputTokens
+      || norm.outputTokens > prev.outputTokens
+      || norm.cachedReadTokens > prev.cachedReadTokens
+      || stepSignal
+    if (increased) {
+      const delta = {
+        inputTokens: Math.max(0, norm.inputTokens - prev.inputTokens),
+        outputTokens: Math.max(0, norm.outputTokens - prev.outputTokens),
+        cachedReadTokens: Math.max(0, norm.cachedReadTokens - prev.cachedReadTokens),
+      }
+      conv.reportedUsage = { ...norm, steps: typeof steps === 'number' ? steps : prev.steps }
+      return delta
+    }
+    return norm
   }
 
   async #acquire(key, signal) {
@@ -1018,20 +1076,16 @@ export class AcpBridge {
             model,
             delta: {},
             finishReason: 'tool_calls',
-            usage: usageOf(turn.usage),
+            usage: usageOf(this.#takeTurnUsage(conv, turn, turn.usage)),
           }))
           yield 'data: [DONE]\n\n'
           return
         } else if (event.kind === 'done') {
           turn.finished = true
           const reason = event.result?.stopReason ?? 'end_turn'
-          if (reason === 'end_turn') {
-            yield sse(chunk({ id, model, delta: {}, finishReason: 'stop', usage: usageOf(event.result?.usage) }))
-          } else if (reason === 'max_tokens') {
-            yield sse(chunk({ id, model, delta: {}, finishReason: 'length', usage: usageOf(event.result?.usage) }))
-          } else {
-            yield sse(chunk({ id, model, delta: {}, finishReason: 'stop', usage: usageOf(event.result?.usage) }))
-          }
+          const finalUsage = this.#takeTurnUsage(conv, turn, event.result?.usage ?? turn.usage)
+          const finishReason = reason === 'max_tokens' ? 'length' : 'stop'
+          yield sse(chunk({ id, model, delta: {}, finishReason, usage: usageOf(finalUsage) }))
           yield 'data: [DONE]\n\n'
           return
         } else if (event.kind === 'error') {
@@ -1074,10 +1128,10 @@ export class AcpBridge {
           conv.issuedIds.add(call.id)
           toolCalls.push(call)
         }
-        return { text, reasoning, toolCalls, park: true, usage: turn.usage }
+        return { text, reasoning, toolCalls, park: true, usage: this.#takeTurnUsage(conv, turn, turn.usage) }
       } else if (event.kind === 'done') {
         turn.finished = true
-        usage = event.result?.usage
+        usage = this.#takeTurnUsage(conv, turn, event.result?.usage ?? turn.usage)
         return { text, reasoning, toolCalls, park: false, usage }
       } else if (event.kind === 'error') {
         return { error: event.error }
@@ -1111,6 +1165,7 @@ export class AcpBridge {
     conv.fingerprint = undefined
     conv.knownDigests = undefined
     conv.prevDigests = undefined
+    conv.reportedUsage = { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, steps: -1 }
     conv.issuedIds.clear()
     conv.tools = []
     if (conv.runnerDir) {
