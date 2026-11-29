@@ -21,6 +21,7 @@
 // handshakes, pool keys, or expose its own /v1 endpoints. Those are Magpie's.
 
 import { createHash, randomBytes } from 'node:crypto'
+import { spawn } from 'node:child_process'
 import {
   PROVIDER,
   DEFAULT_CONSOLE_BASE,
@@ -31,12 +32,14 @@ import {
   identifyKey,
   isStreamBody,
   loadModels,
+  markFallback,
   sanitizeHeaders,
 } from './src/core.mjs'
 import { mistralBody } from './src/thinking.mjs'
 import { fetchBilling, usageFromBilling } from './src/billing.mjs'
 import { createTransport } from './src/transport.mjs'
 import { createAcpBridge } from './src/acp/runtime.mjs'
+import { resolveVibeAcp } from './src/acp/config.mjs'
 import { resolveProxy } from './src/proxy.mjs'
 
 const POLL_EVERY_MS = 3_000
@@ -339,6 +342,18 @@ export async function server(input = {}, options = {}) {
     } catch {}
   }
 
+  // Read a live `auth.options` toggle from the host; fall back to the static
+  // plugins.json option when there is no host (tests / OpenCode).
+  const readBoolOption = (key, fallback) => {
+    let live
+    try {
+      live = input?.magpie?.option?.(providerId, key)
+    } catch {
+      live = undefined
+    }
+    return typeof live === 'boolean' ? live : Boolean(fallback)
+  }
+
   // One resolution for the whole plugin: the control plane, the API sockets and
   // the vibe-acp child all leave through the same proxy. Unset means the
   // environment first, then the Windows system settings, then direct.
@@ -414,7 +429,7 @@ export async function server(input = {}, options = {}) {
     baseUrl,
     fetch: httpFetch,
     userAgent: options.userAgent,
-    includeApiSurface: options.includeApiSurface,
+    includeApiSurface: readBoolOption('include_api_surface', options.includeApiSurface),
     modelsTimeoutMs: options.modelsTimeoutMs,
   })
 
@@ -484,6 +499,7 @@ export async function server(input = {}, options = {}) {
         ...options,
         proxyUrl: resolvedProxy.proxy ?? 'none',
         noProxy: resolvedProxy.bypass.join(','),
+        isDebug: () => readBoolOption('acp_debug', options.debug),
       },
       log,
     })
@@ -491,6 +507,101 @@ export async function server(input = {}, options = {}) {
     ensureBridgeTimer()
     return bridge
   }
+
+  const probeCliInstalled = () => new Promise((resolve) => {
+    const binary = resolveVibeAcp(options.vibeAcpPath)
+    const baseArgs = Array.isArray(options.vibeAcpArgs) ? options.vibeAcpArgs.map(String) : []
+    let child
+    try {
+      const isCmdShim = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)
+      child = spawn(binary, [...baseArgs, '--version'], { windowsHide: true, shell: isCmdShim, stdio: 'ignore' })
+    } catch {
+      resolve(false)
+      return
+    }
+    let settled = false
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch {}
+      done(false)
+    }, 5_000)
+    timer.unref?.()
+    const done = (ok) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(ok)
+    }
+    child.once('error', () => done(false))
+    child.once('exit', (code) => done(code === 0))
+  })
+
+  const authOptions = [
+    {
+      key: 'include_api_surface',
+      label: 'Show API-surface models',
+      labels: { zh: '显示 API 专属模型（Codestral / Ministral / Pixtral）' },
+      description: 'Expose Codestral / Ministral / Pixtral when signed in with an API key (billed to the $30 API pool).',
+      descriptions: { zh: '使用 Studio/API key 时放出 API 专属模型（计入 $30 API 额度）。' },
+      default: options.includeApiSurface === true,
+      filtersModels: true,
+    },
+  ]
+  if (engine === 'acp') {
+    authOptions.push({
+      key: 'acp_debug',
+      label: 'Log ACP subprocess stderr',
+      labels: { zh: '输出 ACP 子进程调试日志' },
+      description: 'Write vibe-acp stderr diagnostics to Magpie plugin logs.',
+      descriptions: { zh: '将 vibe-acp stderr 诊断输出到 Magpie 插件日志。' },
+      default: options.debug === true,
+    })
+  }
+  const authCli = engine === 'acp'
+    ? {
+        name: 'vibe-acp',
+        manual: 'Install Mistral Vibe CLI: uv tool install --python 3.14 mistral-vibe (or set options.vibeAcpPath)',
+        installed: () => probeCliInstalled(),
+        install: async ({ signal } = {}) => {
+          await new Promise((resolve, reject) => {
+            const childEnv = { ...process.env }
+            if (resolvedProxy.proxy) {
+              childEnv.HTTP_PROXY = resolvedProxy.proxy
+              childEnv.HTTPS_PROXY = resolvedProxy.proxy
+              childEnv.ALL_PROXY = resolvedProxy.proxy
+            }
+            if (resolvedProxy.bypass?.length) childEnv.NO_PROXY = resolvedProxy.bypass.join(',')
+            let child
+            try {
+              child = spawn('uv', ['tool', 'install', '--python', '3.14', 'mistral-vibe'], {
+                env: childEnv,
+                windowsHide: true,
+                stdio: 'ignore',
+              })
+            } catch (error) {
+              reject(new Error(`Could not run uv (${error?.message ?? error}); install the Mistral Vibe CLI manually`))
+              return
+            }
+            const onAbort = () => {
+              try { child.kill('SIGKILL') } catch {}
+              reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+            }
+            if (signal?.aborted) {
+              onAbort()
+              return
+            }
+            signal?.addEventListener('abort', onAbort, { once: true })
+            child.once('error', (error) => reject(new Error(`Could not run uv (${error?.code ?? error?.message ?? error}); install the Mistral Vibe CLI manually`)))
+            child.once('exit', (code) => {
+              signal?.removeEventListener('abort', onAbort)
+              if (code === 0) resolve()
+              else reject(new Error(`uv tool install exited with ${code}; install the Mistral Vibe CLI manually`))
+            })
+          })
+          const ok = await probeCliInstalled()
+          if (!ok) throw new Error('vibe-acp still not detected after install; see the manual instructions')
+        },
+      }
+    : undefined
 
   return {
     async config(cfg) {
@@ -513,11 +624,14 @@ export async function server(input = {}, options = {}) {
 
     auth: {
       provider: providerId,
+      options: authOptions,
+      cli: authCli,
 
       methods: [
         {
           type: 'oauth',
           label: 'Sign in with Mistral (browser)',
+          labels: { zh: '浏览器登录 Mistral' },
           authorize: async (_inputs, { signal } = {}) => {
             let started
             try {
@@ -643,6 +757,7 @@ export async function server(input = {}, options = {}) {
         {
           type: 'api',
           label: 'Vibe API key',
+          labels: { zh: '粘贴 Vibe API key' },
           placeholder: 'key made in console.mistral.ai under Code > Vibe Code CLI',
         },
       ],
@@ -692,7 +807,7 @@ export async function server(input = {}, options = {}) {
       id: providerId,
       async models(provider, { auth, signal } = {}) {
         const key = keyOf(auth)
-        if (!key) return provider?.models ?? cloneStaticModels()
+        if (!key) return provider?.models ?? markFallback(cloneStaticModels())
         const info = await keyInfoOf(key, signal)
         return loadModels({ key, keyType: info.keyType, signal, options: modelOptions() })
       },

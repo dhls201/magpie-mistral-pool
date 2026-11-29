@@ -5,6 +5,11 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+if (process.argv.includes('--version')) {
+  process.stdout.write('vibe-acp 0.0.0\n')
+  process.exit(0)
+}
+
 const stdin = process.stdin
 const stdout = process.stdout
 stdin.setEncoding('utf8')

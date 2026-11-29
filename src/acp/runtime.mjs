@@ -358,6 +358,7 @@ export class AcpBridge {
     this.lastUsed = Date.now()
     this.lastPrune = Date.now()
     this.pruneInFlight = false
+    this.warnedSampling = false
     this.bridge = new McpBridge({
       listTools: (tenantKey) => this.#listTools(tenantKey),
       callTool: (request) => this.#callTool(request),
@@ -384,6 +385,18 @@ export class AcpBridge {
       if (conv.turn && !conv.turn.settled && !conv.turn.finished) return true
     }
     return false
+  }
+
+  #debugEnabled() {
+    const fn = this.options.isDebug
+    if (typeof fn === 'function') {
+      try {
+        return fn() === true
+      } catch {
+        return false
+      }
+    }
+    return this.options.debug === true
   }
 
   async dispose() {
@@ -418,6 +431,14 @@ export class AcpBridge {
   async #chat(request, headers, signal) {
     if (!this.apiKey) throw new AcpError('Not signed in', 'AUTH', 401)
     const model = request.model || this.options.defaultModel || 'mistral-medium-latest'
+    if (
+      (request.temperature !== undefined || request.maxTokens !== undefined)
+      && this.#debugEnabled()
+      && !this.warnedSampling
+    ) {
+      this.warnedSampling = true
+      this.log?.('debug', 'vibe-acp does not accept temperature/max_tokens from Chat Completions; those fields are ignored.')
+    }
     const spec = resolveModelSpec(model)
     const effort = resolveEffort(request.effort, spec.thinkingLevels)
     const split = splitSystem(request.messages)
@@ -678,7 +699,7 @@ export class AcpBridge {
     child.stderr?.setEncoding?.('utf8')
     child.stderr?.on('data', (value) => {
       stderr = (stderr + String(value)).slice(-8_192)
-      if (this.options.debug) this.log?.('debug', `vibe-acp stderr: ${String(value).slice(0, 400)}`)
+      if (this.#debugEnabled()) this.log?.('debug', `vibe-acp stderr: ${String(value).slice(0, 400)}`)
     })
 
     const peer = new JsonRpcPeer(child.stdout, child.stdin, {

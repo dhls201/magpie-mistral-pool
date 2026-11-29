@@ -969,3 +969,30 @@ test('a compact request (tools: []) runs on its own lane and keeps the main chil
     await acp.dispose()
   }
 })
+
+test('acp logs a one-time note that temperature/max_tokens are ignored', async () => {
+  const logs = []
+  const acp = new AcpBridge({
+    apiKey: 'test-key',
+    options: {
+      vibeAcpPath: process.execPath,
+      vibeAcpArgs: [fake],
+      sourceVibeHome: emptyHome,
+      sessionsDir: join(tmpdir(), 'magpie-acp-test-sessions'),
+      firstOutputMs: 5_000,
+      idleMs: 5_000,
+      debug: true,
+    },
+    log: (level, message) => logs.push(`${level}:${message}`),
+  })
+  try {
+    const res = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'sampling-1',
+      payload: payload({ temperature: 0.2, max_tokens: 64 }),
+    }))
+    await res.text()
+    assert.ok(logs.some((line) => /temperature\/max_tokens/.test(line)), logs.join('\n'))
+  } finally {
+    await acp.dispose()
+  }
+})

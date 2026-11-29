@@ -10,6 +10,20 @@ export const DEFAULT_BASE = 'https://api.mistral.ai/v1'
 export const DEFAULT_CONSOLE_BASE = 'https://console.mistral.ai'
 export const DEFAULT_LIMIT = { context: 262_144, output: 32_768 }
 
+const FALLBACK = Symbol.for('magpie.fellBack')
+
+/**
+ * Tag a model map as a cache/static fallback so the host can tell the user the
+ * list was not fetched live. Non-enumerable so Object.keys / deepEqual /
+ * structuredClone stay unchanged.
+ */
+export function markFallback(models) {
+  if (models && (typeof models === 'object' || typeof models === 'function')) {
+    Object.defineProperty(models, FALLBACK, { value: true, enumerable: false, configurable: true })
+  }
+  return models
+}
+
 const trimBase = (value, fallback = '') => {
   const out = String(value ?? fallback).trim().replace(/\/+$/, '')
   return out || fallback
@@ -394,7 +408,7 @@ export async function loadModels({ key, keyType = 'unknown', signal, options = {
     }
   }
   if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
-  return cloneStaticModels()
+  return markFallback(cloneStaticModels())
 }
 
 /**

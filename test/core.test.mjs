@@ -213,3 +213,13 @@ test('identifyKey rethrows a caller abort instead of reporting unknown', async (
     }),
   )
 })
+
+test('loadModels marks its static fallback non-enumerably as fellBack', async () => {
+  const models = await loadModels({
+    key: 'k',
+    options: { fetch: async () => new Response('gone', { status: 500 }) },
+  })
+  assert.equal(models[Symbol.for('magpie.fellBack')], true)
+  const descriptor = Object.getOwnPropertyDescriptor(models, Symbol.for('magpie.fellBack'))
+  assert.equal(descriptor.enumerable, false)
+})

@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import plugin, { server, _internal } from '../index.mjs'
 
@@ -453,4 +455,64 @@ test('provider.models and auth.usage abort when the caller signal is already can
   await assert.rejects(
     hooks.auth.usage(async () => ({ type: 'api', key: KEY }), undefined, { signal: controller.signal }),
   )
+})
+
+test('auth.options declares a lower-case include_api_surface toggle and only acp adds acp_debug', async () => {
+  const direct = await server({}, {})
+  assert.ok(Array.isArray(direct.auth.options))
+  const include = direct.auth.options.find((option) => option.key === 'include_api_surface')
+  assert.ok(include)
+  assert.match(include.key, /^[a-z0-9_-]{1,40}$/)
+  assert.equal(include.filtersModels, true)
+  assert.equal(include.default, false)
+  assert.equal(direct.auth.options.find((option) => option.key === 'acp_debug'), undefined)
+
+  const acp = await server({}, { engine: 'acp' })
+  assert.ok(acp.auth.options.find((option) => option.key === 'acp_debug'))
+  for (const option of acp.auth.options) assert.match(option.key, /^[a-z0-9_-]{1,40}$/)
+})
+
+test('input.magpie.option toggles include_api_surface live', async () => {
+  const state = mockServer({ planType: 'API' })
+  let live = false
+  const input = { magpie: { option: (_pid, key) => (key === 'include_api_surface' ? live : undefined) } }
+  const hooks = await server(input, optionsFor(state))
+  const off = await hooks.provider.models({ models: {} }, { auth: { key: KEY } })
+  assert.equal(off['codestral-latest'], undefined)
+  live = true
+  const on = await hooks.provider.models({ models: {} }, { auth: { key: KEY } })
+  assert.ok(on['codestral-latest'])
+})
+
+test('engine acp exposes auth.cli that detects the vibe-acp binary', async () => {
+  const acp = await server({}, {
+    engine: 'acp',
+    vibeAcpPath: process.execPath,
+    vibeAcpArgs: ['-e', 'process.exit(0)'],
+  })
+  assert.ok(acp.auth.cli)
+  assert.equal(acp.auth.cli.name, 'vibe-acp')
+  assert.equal(await acp.auth.cli.installed(), true)
+
+  const missing = await server({}, { engine: 'acp', vibeAcpPath: join(tmpdir(), 'definitely-missing-vibe-acp-xyz') })
+  assert.equal(await missing.auth.cli.installed(), false)
+
+  const direct = await server({}, {})
+  assert.equal(direct.auth.cli, undefined)
+})
+
+test('auth.methods carry Chinese labels', async () => {
+  const hooks = await server({}, {})
+  const [oauth, api] = hooks.auth.methods
+  assert.equal(oauth.labels?.zh, '浏览器登录 Mistral')
+  assert.equal(api.labels?.zh, '粘贴 Vibe API key')
+})
+
+test('the static model fallback carries a non-enumerable magpie.fellBack mark', async () => {
+  const hooks = await server({}, {})
+  const models = await hooks.provider.models({}, {})
+  assert.equal(models[Symbol.for('magpie.fellBack')], true)
+  const descriptor = Object.getOwnPropertyDescriptor(models, Symbol.for('magpie.fellBack'))
+  assert.equal(descriptor.enumerable, false)
+  assert.ok(Object.keys(models).length > 0)
 })
