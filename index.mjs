@@ -300,6 +300,11 @@ function createAcpFetch({ bridge, fallback }) {
         signal: init.signal ?? request?.signal,
       })
     } catch (error) {
+      // A caller-initiated abort must keep rejecting like the direct engine,
+      // not be flattened into a 499 JSON body. Only the caller's own signal
+      // qualifies (never a bare AbortError from an internal controller).
+      const activeSignal = init.signal ?? request?.signal
+      if (activeSignal?.aborted) throw error
       const status = Number(error?.status) >= 400 ? Number(error.status) : 500
       return new Response(JSON.stringify({
         error: {
@@ -377,7 +382,7 @@ export async function server(input = {}, options = {}) {
   }
 
   const keyTypes = new Map()
-  const keyInfoOf = async (key) => {
+  const keyInfoOf = async (key, signal) => {
     const now = Date.now()
     const hit = keyTypes.get(key)
     if (hit && hit.until > now) return hit.value
@@ -386,11 +391,20 @@ export async function server(input = {}, options = {}) {
       fetch: httpFetch,
       userAgent: options.userAgent,
       timeoutMs: options.whoamiTimeoutMs,
+      signal,
     })
     const retryTtl = Number.isFinite(Number(options.whoamiRetryMs)) && Number(options.whoamiRetryMs) >= 0
       ? Number(options.whoamiRetryMs)
       : 15_000
-    const ttl = value.status ? KEY_TYPE_TTL_MS : retryTtl
+    const status = Number(value.status)
+    if (status === 401) {
+      // The key was revoked/expired: drop its bridge and re-verify on the next call.
+      keyTypes.delete(key)
+      evictBridge(key)
+      return value
+    }
+    const ok = status >= 200 && status < 300
+    const ttl = ok ? KEY_TYPE_TTL_MS : retryTtl
     keyTypes.set(key, { value, until: now + ttl })
     if (keyTypes.size > 32) keyTypes.delete(keyTypes.keys().next().value)
     return value
@@ -406,11 +420,49 @@ export async function server(input = {}, options = {}) {
 
   const acpBridges = new Map()
   const maxBridges = Number(options.maxBridges) > 0 ? Number(options.maxBridges) : 4
-  const isBridgeBusy = (bridge) =>
-    bridge.stats.activeRequests > 0
-    || [...bridge.conversations.values()].some((conv) =>
-      conv.turn?.pendingCalls.size > 0
-      || (conv.turn && !conv.turn.settled && !conv.turn.finished))
+  const bridgeTtlMs = options.bridgeTtlMs === 0 || options.bridgeTtlMs === false
+    ? 0
+    : (Number(options.bridgeTtlMs) > 0 ? Number(options.bridgeTtlMs) : 30 * 60_000)
+  const isBridgeBusy = (bridge) => (
+    typeof bridge.isBusy === 'function'
+      ? bridge.isBusy()
+      : bridge.stats.activeRequests > 0
+        || [...bridge.conversations.values()].some((conv) =>
+          conv.turn?.pendingCalls.size > 0
+          || (conv.turn && !conv.turn.settled && !conv.turn.finished))
+  )
+  let bridgeTimer
+  const stopBridgeTimer = () => {
+    if (bridgeTimer) {
+      clearInterval(bridgeTimer)
+      bridgeTimer = undefined
+    }
+  }
+  const evictBridge = (key) => {
+    const bridge = acpBridges.get(key)
+    if (!bridge) return
+    acpBridges.delete(key)
+    try {
+      Promise.resolve(bridge.dispose?.()).catch(() => {})
+    } catch {
+      // dispose already gone
+    }
+    if (acpBridges.size === 0) stopBridgeTimer()
+  }
+  const ensureBridgeTimer = () => {
+    if (bridgeTtlMs <= 0 || bridgeTimer || acpBridges.size === 0) return
+    bridgeTimer = setInterval(() => {
+      const now = Date.now()
+      for (const [key, bridge] of [...acpBridges.entries()]) {
+        const live = bridge.stats?.live ?? 0
+        if (!isBridgeBusy(bridge) && live === 0 && now - (bridge.lastUsed ?? 0) > bridgeTtlMs) {
+          evictBridge(key)
+        }
+      }
+      if (acpBridges.size === 0) stopBridgeTimer()
+    }, 60_000)
+    bridgeTimer.unref?.()
+  }
   const acpFor = (key) => {
     const existing = acpBridges.get(key)
     if (existing) {
@@ -436,6 +488,7 @@ export async function server(input = {}, options = {}) {
       log,
     })
     acpBridges.set(key, bridge)
+    ensureBridgeTimer()
     return bridge
   }
 
@@ -594,19 +647,21 @@ export async function server(input = {}, options = {}) {
         },
       ],
 
-      async usage(getAuth) {
+      async usage(getAuth, _provider, { signal } = {}) {
         const key = keyOf(await getAuth())
         if (!key) return { error: 'Not signed in', windows: [] }
         try {
-          const info = await keyInfoOf(key)
+          const info = await keyInfoOf(key, signal)
           const billing = await fetchBilling(key, {
             baseUrl,
             fetch: httpFetch,
             userAgent: options.userAgent,
             timeoutMs: options.billingTimeoutMs,
+            signal,
           })
           return usageFromBilling(billing, info)
         } catch (error) {
+          if (signal?.aborted) throw error
           return { error: `Mistral billing read failed: ${error?.message ?? error}`, windows: [] }
         }
       },
@@ -635,11 +690,11 @@ export async function server(input = {}, options = {}) {
 
     provider: {
       id: providerId,
-      async models(provider, { auth } = {}) {
+      async models(provider, { auth, signal } = {}) {
         const key = keyOf(auth)
         if (!key) return provider?.models ?? cloneStaticModels()
-        const info = await keyInfoOf(key)
-        return loadModels({ key, keyType: info.keyType, options: modelOptions() })
+        const info = await keyInfoOf(key, signal)
+        return loadModels({ key, keyType: info.keyType, signal, options: modelOptions() })
       },
     },
 

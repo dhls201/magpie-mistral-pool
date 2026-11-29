@@ -190,3 +190,26 @@ test('an API key sees API-surface models only when asked', async () => {
   })
   assert.deepEqual(Object.keys(all).sort(), ['codestral-latest', 'mistral-medium-latest'])
 })
+
+test('loadModels rethrows a caller abort instead of the static fallback', async () => {
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(
+    loadModels({
+      key: 'k',
+      signal: controller.signal,
+      options: { fetch: async () => { throw new DOMException('aborted', 'AbortError') } },
+    }),
+  )
+})
+
+test('identifyKey rethrows a caller abort instead of reporting unknown', async () => {
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(
+    identifyKey('k', {
+      signal: controller.signal,
+      fetch: async () => { throw new DOMException('aborted', 'AbortError') },
+    }),
+  )
+})

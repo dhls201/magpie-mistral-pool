@@ -15,6 +15,31 @@ const trimBase = (value, fallback = '') => {
   return out || fallback
 }
 
+/**
+ * Merge the host's caller signal with an internal timeout so either one can
+ * abort an in-flight control-plane request. Falls back to a manual controller
+ * when `AbortSignal.any` is unavailable.
+ */
+export function combineSignal(timeoutMs, callerSignal) {
+  const ms = Number(timeoutMs)
+  const timeout = Number.isFinite(ms) && ms > 0 ? AbortSignal.timeout(ms) : undefined
+  if (!callerSignal) return timeout
+  if (!timeout) return callerSignal
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([callerSignal, timeout])
+  const controller = new AbortController()
+  const abort = (reason) => {
+    if (!controller.signal.aborted) controller.abort(reason)
+  }
+  if (callerSignal.aborted) {
+    abort(callerSignal.reason)
+    return controller.signal
+  }
+  callerSignal.addEventListener('abort', () => abort(callerSignal.reason), { once: true })
+  const timer = setTimeout(() => abort(new DOMException('Timed out', 'TimeoutError')), ms)
+  timer.unref?.()
+  return controller.signal
+}
+
 /** The Chat Completions base, without a trailing slash. */
 export function baseUrlOf(options = {}) {
   return trimBase(options.baseUrl, DEFAULT_BASE)
@@ -333,14 +358,16 @@ async function getJson(fetchImpl, url, key, options) {
   try {
     const response = await fetchImpl(url, {
       headers: sanitizeHeaders(null, { key, userAgent: options.userAgent }),
-      signal: AbortSignal.timeout(options.modelsTimeoutMs ?? 15_000),
+      signal: combineSignal(options.modelsTimeoutMs ?? 15_000, options.signal),
     })
     if (!response.ok) {
       await response.body?.cancel?.().catch?.(() => {})
       return null
     }
     return await response.json().catch(() => null)
-  } catch {
+  } catch (error) {
+    // A caller-initiated abort must surface (never degrade to a static list).
+    if (options.signal?.aborted) throw error
     return null
   }
 }
@@ -350,21 +377,23 @@ async function getJson(fetchImpl, url, key, options) {
  * the static surface. A Vibe or unknown key never sees API-surface models;
  * an API key sees everything only when `includeApiSurface` is on.
  */
-export async function loadModels({ key, keyType = 'unknown', options = {} } = {}) {
+export async function loadModels({ key, keyType = 'unknown', signal, options = {} } = {}) {
   const base = baseUrlOf(options)
   const fetchImpl = options.fetch ?? globalThis.fetch
   const vibeOnly = !(keyType === 'api' && options.includeApiSurface === true)
+  const opts = signal ? { ...options, signal } : options
 
   if (key) {
-    const catalog = await getJson(fetchImpl, `${base}/model-catalog?surface=vibe-code`, key, options)
+    const catalog = await getJson(fetchImpl, `${base}/model-catalog?surface=vibe-code`, key, opts)
     if (Array.isArray(catalog?.models) && catalog.models.length) {
       return withCliAliases(modelsFromCatalog(catalog.models, { vibeOnly }), vibeOnly)
     }
-    const list = await getJson(fetchImpl, `${base}/models`, key, options)
+    const list = await getJson(fetchImpl, `${base}/models`, key, opts)
     if (Array.isArray(list?.data) && list.data.length) {
       return withCliAliases(modelsFromList(list.data, { vibeOnly }), vibeOnly)
     }
   }
+  if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
   return cloneStaticModels()
 }
 
@@ -380,10 +409,11 @@ export async function identifyKey(key, options = {}) {
   // version segment is stripped, so `https://api.mistral.ai/v1` asks
   // `https://api.mistral.ai/api/vibe/whoami`, never `/v1/api/vibe/whoami`.
   const consoleBase = options.consoleBase ?? options.baseUrl
+  if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
   try {
     const response = await fetchImpl(whoamiUrlOf({ consoleBase }), {
       headers: sanitizeHeaders(null, { key, userAgent: options.userAgent }),
-      signal: AbortSignal.timeout(options.timeoutMs ?? 5_000),
+      signal: combineSignal(options.timeoutMs ?? 5_000, options.signal),
     })
     if (!response.ok) {
       await response.body?.cancel?.().catch?.(() => {})
@@ -397,7 +427,8 @@ export async function identifyKey(key, options = {}) {
       planName: typeof data?.plan_name === 'string' ? data.plan_name : undefined,
       status: response.status,
     }
-  } catch {
+  } catch (error) {
+    if (options.signal?.aborted) throw error
     return { keyType: 'unknown' }
   }
 }

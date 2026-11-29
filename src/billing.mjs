@@ -5,7 +5,7 @@
 // not have; a 403 there is normal and must degrade to "plan only", never
 // break the usage card.
 
-import { baseUrlOf, sanitizeHeaders } from './core.mjs'
+import { baseUrlOf, combineSignal, sanitizeHeaders } from './core.mjs'
 
 const POOLS = [
   ['vibe_budget', 'Monthly Vibe'],
@@ -84,14 +84,16 @@ export async function fetchBilling(key, options = {}) {
     try {
       const response = await fetchImpl(`${base}${path}`, {
         headers,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: combineSignal(timeoutMs, options.signal),
       })
       if (!response.ok) {
         await response.body?.cancel?.().catch?.(() => {})
         return { status: response.status, data: null }
       }
       return { status: response.status, data: await response.json().catch(() => null) }
-    } catch {
+    } catch (error) {
+      // Surface a caller-initiated abort; only network/timeout becomes status 0.
+      if (options.signal?.aborted) throw error
       return { status: 0, data: null }
     }
   }

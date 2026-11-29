@@ -378,3 +378,79 @@ test('a second ACP entry with a custom providerId gets a distinct name', async (
   await hooks.config(cfg)
   assert.equal(cfg.provider['mistral-vibe-acp-2'].name, 'Mistral Vibe (ACP · mistral-vibe-acp-2)')
 })
+
+test('a whoami 503 uses the short retry TTL, not the 10 minute cache', async () => {
+  let whoamiCalls = 0
+  const base = mockServer({ planType: 'API' })
+  const fetchImpl = async (input, init) => {
+    const url = new URL(typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input))
+    if (url.pathname === '/api/vibe/whoami') {
+      whoamiCalls += 1
+      if (whoamiCalls === 1) return json({ error: 'unavailable' }, 503)
+    }
+    return base.fetchImpl(input, init)
+  }
+  const hooks = await server({}, { ...optionsFor(base, { includeApiSurface: true, whoamiRetryMs: 0 }), fetch: fetchImpl })
+  const first = await hooks.provider.models({ models: {} }, { auth: { key: KEY } })
+  assert.equal(first['codestral-latest'], undefined)
+  assert.equal(whoamiCalls, 1)
+  const second = await hooks.provider.models({ models: {} }, { auth: { key: KEY } })
+  assert.ok(second['codestral-latest'])
+  assert.equal(whoamiCalls, 2)
+})
+
+test('a whoami 401 is not cached and re-verifies immediately', async () => {
+  let whoamiCalls = 0
+  const base = mockServer({ planType: 'CHAT' })
+  const fetchImpl = async (input, init) => {
+    const url = new URL(typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input))
+    if (url.pathname === '/api/vibe/whoami') {
+      whoamiCalls += 1
+      if (whoamiCalls === 1) return json({ error: 'unauthorized' }, 401)
+    }
+    return base.fetchImpl(input, init)
+  }
+  const hooks = await server({}, { ...optionsFor(base, { whoamiRetryMs: 60_000 }), fetch: fetchImpl })
+  await hooks.provider.models({ models: {} }, { auth: { key: KEY } })
+  assert.equal(whoamiCalls, 1)
+  await hooks.provider.models({ models: {} }, { auth: { key: KEY } })
+  assert.equal(whoamiCalls, 2)
+})
+
+test('createAcpFetch rethrows a caller abort but keeps internal errors as JSON', async () => {
+  const aborted = new Error('aborted')
+  aborted.code = 'ABORTED'
+  aborted.status = 499
+  const controller = new AbortController()
+  controller.abort()
+  const fetch = _internal.createAcpFetch({
+    bridge: { fetch: async () => { throw aborted } },
+    fallback: async () => new Response('x'),
+  })
+  await assert.rejects(
+    fetch('https://api.mistral.ai/v1/chat/completions', { method: 'POST', body: '{}', signal: controller.signal }),
+    (error) => error === aborted,
+  )
+
+  const internal = new Error('internal abort')
+  internal.name = 'AbortError'
+  internal.status = 500
+  const fetch2 = _internal.createAcpFetch({
+    bridge: { fetch: async () => { throw internal } },
+    fallback: async () => new Response('x'),
+  })
+  const response = await fetch2('https://api.mistral.ai/v1/chat/completions', { method: 'POST', body: '{}' })
+  assert.equal(response.status, 500)
+})
+
+test('provider.models and auth.usage abort when the caller signal is already cancelled', async () => {
+  const hooks = await server({}, optionsFor(mockServer()))
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(
+    hooks.provider.models({ models: {} }, { auth: { key: KEY }, signal: controller.signal }),
+  )
+  await assert.rejects(
+    hooks.auth.usage(async () => ({ type: 'api', key: KEY }), undefined, { signal: controller.signal }),
+  )
+})

@@ -355,6 +355,7 @@ export class AcpBridge {
     this.conversations = new Map()
     this.mutexes = new Map()
     this.activeRequests = 0
+    this.lastUsed = Date.now()
     this.lastPrune = Date.now()
     this.pruneInFlight = false
     this.bridge = new McpBridge({
@@ -372,6 +373,7 @@ export class AcpBridge {
       conversations: this.conversations.size,
       live: [...this.conversations.values()].filter((conv) => conv.alive).length,
       activeRequests: this.activeRequests,
+      lastUsed: this.lastUsed,
     }
   }
 
@@ -398,6 +400,7 @@ export class AcpBridge {
    * transport in the plugin.
    */
   async fetch(url, init = {}) {
+    this.lastUsed = Date.now()
     const target = typeof url === 'string' ? url : url?.url
     if (!/\/chat\/completions(?:\?|$)/i.test(String(target))) {
       throw new AcpError(`ACP provider only serves /chat/completions, not ${target}`, 'BAD_REQUEST', 404)
@@ -938,6 +941,7 @@ export class AcpBridge {
       return new Response(this.#stream(turn, first, { id, model, signal, release, conv, onFinish: () => {
         if (conv.turn === turn && !turn.pendingCalls.size) conv.turn = undefined
         conv.lastUsed = Date.now()
+        this.lastUsed = Date.now()
       } }), {
         status: 200,
         headers: {
@@ -981,6 +985,7 @@ export class AcpBridge {
     return new Response(this.#stream(turn, undefined, { id, model, signal, release, conv, onFinish: () => {
       if (conv.turn === turn && !turn.pendingCalls.size) conv.turn = undefined
       conv.lastUsed = Date.now()
+      this.lastUsed = Date.now()
     } }), {
       status: 200,
       headers: {

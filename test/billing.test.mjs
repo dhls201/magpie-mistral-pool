@@ -121,3 +121,14 @@ test('usageFromBilling reports 401 expiry and unreachable endpoints', () => {
   assert.deepEqual(mixed.windows, [])
   assert.match(mixed.error, /subscription=0, budget=502/)
 })
+
+test('fetchBilling rethrows a caller abort instead of reporting unreachable', async () => {
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(
+    fetchBilling('k', {
+      signal: controller.signal,
+      fetch: async () => { throw new DOMException('aborted', 'AbortError') },
+    }),
+  )
+})
