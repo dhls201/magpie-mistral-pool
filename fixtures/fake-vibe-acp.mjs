@@ -186,6 +186,23 @@ async function prompt(rpcId, params) {
     return
   }
 
+  if (text.includes('TRIGGER_FLAT_USAGE')) {
+    // Re-emit the current cumulative snapshot without advancing it.
+    notifyUsage(40000)
+    notify('session/update', {
+      sessionId: 'fake-session',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `cum-flat:turn=${turn}` } },
+    })
+    send({
+      id: rpcId,
+      result: {
+        stopReason: 'end_turn',
+        usage: { inputTokens: cumulative.input, outputTokens: cumulative.output, cachedReadTokens: cumulative.cached },
+      },
+    })
+    return
+  }
+
   if (text.includes('TRIGGER_CUMULATIVE')) {
     // Mimic vibe-acp: _meta.promptTokens/cachedTokens and PromptResponse.usage
     // are session-lifetime cumulative totals, `used` is the live context size.

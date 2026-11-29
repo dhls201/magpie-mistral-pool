@@ -161,7 +161,7 @@ So a blank `proxyUrl` means "auto": change the Clash port, switch clients or ena
 
 - Loopback (`127.*`, `::1`, `localhost`) is always direct, so the plugin's own smoke tests and local endpoints are unaffected.
 - Only the static system setting is read; PAC scripts are never evaluated, and a system with only a PAC URL falls back to direct — which is what TUN mode wants anyway.
-- All three exits share one result: the control plane (`whoami` / `billing`), the API sockets and the `vibe-acp` child. The child gets `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` from the plugin, and its `NO_PROXY` merges the options, `noProxy`, the system exceptions and loopback.
+- All three exits share one result: the control plane (`whoami` / `billing`), the API sockets and the `vibe-acp` child. The child gets `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` from the plugin; its `NO_PROXY` matches the plugin's own bypass rules — an explicit `noProxy` overrides the host `NO_PROXY` / `no_proxy`, otherwise the environment list and system exceptions apply, with loopback always appended.
 - On Node, proxying needs `undici` (an optional dependency) because the plugin builds a `ProxyAgent`. Under Magpie's Bun host the plugin never loads `undici` (that would bypass the host fetch); it passes the resolved proxy as Bun's per-request `proxy` option, so the host's proxy and CA settings still apply.
 - The undici agent's `headersTimeout` / `bodyTimeout` are disabled on purpose: the 300 s defaults would fire before a late first byte and waste the 720 s budget. The plugin's own 720 s / 300 s watchdogs own both deadlines.
 
@@ -204,6 +204,13 @@ intended. This release also completes lifecycle management (runner temp dirs
 cleaned on exit/error/next start, session storage auto-rotation, idle-bridge TTL
 recycling), host `AbortSignal` propagation, and Magpie-native `auth.options`,
 `auth.cli` detection/install guidance and a static-model fallback marker.
+
+Since v0.1.7, a new bridge runs its first session-storage sweep immediately
+instead of waiting an hour, and a billing 401 clears the cached `whoami` result
+and disposes the matching ACP bridge, so a dead key cannot keep hitting stale
+state. A flat cumulative usage snapshot now reports a true zero delta instead
+of echoing the previous turn; idle-bridge LRU eviction shares the same cleanup
+path, and a failed CLI install no longer leaves an abort listener behind.
 
 ## Troubleshooting
 

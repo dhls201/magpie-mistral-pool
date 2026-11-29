@@ -356,7 +356,7 @@ export class AcpBridge {
     this.mutexes = new Map()
     this.activeRequests = 0
     this.lastUsed = Date.now()
-    this.lastPrune = Date.now()
+    this.lastPrune = 0
     this.pruneInFlight = false
     this.warnedSampling = false
     this.bridge = new McpBridge({
@@ -586,6 +586,13 @@ export class AcpBridge {
       }
       conv.reportedUsage = { ...norm, steps: typeof steps === 'number' ? steps : prev.steps }
       return delta
+    }
+    // Totals did not advance. In a confirmed cumulative session (we have seen
+    // a step counter) this turn simply spent nothing, so report a zero delta
+    // instead of echoing the previous turn's totals. Fixed mock reporters that
+    // never emit a step signal keep echoing their constant value.
+    if (typeof prev.steps === 'number' && prev.steps >= 0) {
+      return { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0 }
     }
     return norm
   }

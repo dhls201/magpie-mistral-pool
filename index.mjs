@@ -486,10 +486,10 @@ export async function server(input = {}, options = {}) {
       return existing
     }
     if (acpBridges.size >= maxBridges) {
-      for (const [candidateKey, candidate] of acpBridges) {
-        if (isBridgeBusy(candidate)) continue
-        candidate.dispose?.().catch?.(() => {})
-        acpBridges.delete(candidateKey)
+      for (const candidateKey of [...acpBridges.keys()]) {
+        const candidate = acpBridges.get(candidateKey)
+        if (!candidate || isBridgeBusy(candidate)) continue
+        evictBridge(candidateKey)
         if (acpBridges.size < maxBridges) break
       }
     }
@@ -590,7 +590,10 @@ export async function server(input = {}, options = {}) {
               return
             }
             signal?.addEventListener('abort', onAbort, { once: true })
-            child.once('error', (error) => reject(new Error(`Could not run uv (${error?.code ?? error?.message ?? error}); install the Mistral Vibe CLI manually`)))
+            child.once('error', (error) => {
+              signal?.removeEventListener('abort', onAbort)
+              reject(new Error(`Could not run uv (${error?.code ?? error?.message ?? error}); install the Mistral Vibe CLI manually`))
+            })
             child.once('exit', (code) => {
               signal?.removeEventListener('abort', onAbort)
               if (code === 0) resolve()
@@ -774,7 +777,13 @@ export async function server(input = {}, options = {}) {
             timeoutMs: options.billingTimeoutMs,
             signal,
           })
-          return usageFromBilling(billing, info)
+          const usage = usageFromBilling(billing, info)
+          if (usage.signIn === 'expired') {
+            // whoami may still be cached; a billing 401 means the key is dead.
+            keyTypes.delete(key)
+            evictBridge(key)
+          }
+          return usage
         } catch (error) {
           if (signal?.aborted) throw error
           return { error: `Mistral billing read failed: ${error?.message ?? error}`, windows: [] }

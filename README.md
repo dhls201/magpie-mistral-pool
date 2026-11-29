@@ -159,7 +159,7 @@ vibe-acp --version
 
 - 回环地址（`127.*`、`::1`、`localhost`）永远直连，插件自己的冒烟测试与本地端点不受影响。
 - 只读系统代理的静态设置，不执行 PAC 脚本；系统只配了 PAC 而没有静态端口时按直连处理——TUN 模式下本来就该这样。
-- 三个出口共用同一份解析结果：控制面（`whoami` / `billing`）、API 传输、`vibe-acp` 子进程。子进程的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 由它写入，`NO_PROXY` 会合并选项、`noProxy`、系统例外表与回环地址。
+- 三个出口共用同一份解析结果：控制面（`whoami` / `billing`）、API 传输、`vibe-acp` 子进程。子进程的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 由它写入；`NO_PROXY` 与插件直连规则保持一致——显式 `noProxy` 会覆盖宿主 `NO_PROXY` / `no_proxy`，未显式设置时沿用环境变量与系统例外表，并始终并上回环地址。
 - Node 下走代理需要 `undici`（可选依赖），插件建 `ProxyAgent`；Magpie 的 Bun 宿主下插件完全不加载 `undici`（那会绕开宿主 fetch），而是把解析出的代理作为 Bun 的按请求 `proxy` 选项传给宿主 `fetch`，宿主的代理与 CA 设置照常生效。
 - undici agent 的 `headersTimeout` / `bodyTimeout` 是故意关掉的：默认 300 s 会在首字节晚到的请求上先动手，把 720 s 的预算废掉；首字节与空闲分别由插件的 720 s / 300 s 看门狗接管。
 
@@ -191,6 +191,11 @@ REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
 `vibe-acp` 子进程，压缩后回到主车道时 v0.1.4 的温热重放得以真正命中。本版还补齐了完整生命周期
 （子进程临时目录退出/异常清理、会话存储自动轮换、空闲桥 TTL 回收）、宿主 `AbortSignal`
 全链路透传，以及 Magpie 原生 `auth.options` 开关、`auth.cli` 检测/安装引导与静态模型回退标记。
+
+从 v0.1.7 起，新桥的首次巡检会立即执行会话存储轮换，不再先等一小时；
+计费接口返回 401 时也会立刻清空 `whoami` 缓存并销毁对应 ACP 桥，避免死 key 继续
+命中旧缓存。累计用量快照没有推进时按真实零增量返回，不再回显上一轮 token；
+空闲桥 LRU 淘汰复用统一清理路径，CLI 安装失败时也不会遗留 abort 监听。
 
 ## 排错
 

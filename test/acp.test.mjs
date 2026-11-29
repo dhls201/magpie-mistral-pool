@@ -893,6 +893,30 @@ test('cumulative session usage is reported as a per-turn delta across turns', as
   }
 })
 
+test('a flat cumulative usage snapshot reports zero after a known baseline', async () => {
+  const acp = bridge()
+  try {
+    const first = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'cum-flat-1',
+      payload: payload({ messages: [{ role: 'user', content: 'TRIGGER_CUMULATIVE baseline' }], stream: false }),
+    }))
+    assert.equal(first.status, 200)
+    const body1 = await first.json()
+    assert.equal(body1.usage.prompt_tokens, 40000)
+
+    const second = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'cum-flat-1',
+      payload: payload({ messages: [{ role: 'user', content: 'TRIGGER_FLAT_USAGE unchanged' }], stream: false }),
+    }))
+    assert.equal(second.status, 200)
+    const body2 = await second.json()
+    assert.equal(body2.usage.prompt_tokens, 0)
+    assert.equal(body2.usage.completion_tokens, 0)
+  } finally {
+    await acp.dispose()
+  }
+})
+
 test('a single long turn reports only its incremental usage across parks', async () => {
   const acp = bridge({ relayAfterMs: 30_000 })
   try {

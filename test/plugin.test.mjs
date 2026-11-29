@@ -419,6 +419,34 @@ test('a whoami 401 is not cached and re-verifies immediately', async () => {
   assert.equal(whoamiCalls, 2)
 })
 
+test('a billing 401 clears the whoami cache so models re-verifies immediately', async () => {
+  let whoamiCalls = 0
+  let billingExpired = false
+  const base = mockServer({ planType: 'CHAT' })
+  const fetchImpl = async (input, init) => {
+    const url = new URL(typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input))
+    if (url.pathname === '/api/vibe/whoami') whoamiCalls += 1
+    if (billingExpired && (url.pathname === '/v1/billing/subscription' || url.pathname === '/v1/billing/budget')) {
+      return json({ error: 'unauthorized' }, 401)
+    }
+    return base.fetchImpl(input, init)
+  }
+  const hooks = await server({}, {
+    ...optionsFor(base, { whoamiRetryMs: 60_000 }),
+    fetch: fetchImpl,
+  })
+
+  await hooks.provider.models({ models: {} }, { auth: { key: KEY } })
+  assert.equal(whoamiCalls, 1)
+
+  billingExpired = true
+  const usage = await hooks.auth.usage(async () => ({ type: 'api', key: KEY }))
+  assert.equal(usage.signIn, 'expired')
+
+  await hooks.provider.models({ models: {} }, { auth: { key: KEY } })
+  assert.equal(whoamiCalls, 2)
+})
+
 test('createAcpFetch rethrows a caller abort but keeps internal errors as JSON', async () => {
   const aborted = new Error('aborted')
   aborted.code = 'ABORTED'
