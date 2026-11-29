@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -471,6 +472,8 @@ test('a billing 401 clears the whoami cache so models re-verifies immediately', 
 
 test('a cached ACP loader reopens after its bridge is evicted', async () => {
   let billingExpired = false
+  const vibeHome = join(tmpdir(), `magpie-plugin-vibe-home-${process.pid}-${Date.now()}`)
+  const sessionsDir = join(tmpdir(), `magpie-plugin-sessions-${process.pid}-${Date.now()}`)
   const state = mockServer({ planType: 'CHAT' })
   const fetchImpl = async (input, init) => {
     const url = new URL(typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input))
@@ -483,35 +486,45 @@ test('a cached ACP loader reopens after its bridge is evicted', async () => {
     engine: 'acp',
     vibeAcpPath: process.execPath,
     vibeAcpArgs: [fake],
-    sourceVibeHome: join(tmpdir(), `magpie-plugin-vibe-home-${process.pid}-${Date.now()}`),
-    sessionsDir: join(tmpdir(), `magpie-plugin-sessions-${process.pid}-${Date.now()}`),
+    sourceVibeHome: vibeHome,
+    sessionsDir,
     proxyUrl: 'none',
     fetch: fetchImpl,
   }))
-  const loader = await hooks.auth.loader(async () => ({ type: 'api', key: KEY }))
-  const chat = () => loader.fetch('https://api.mistral.ai/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-session-id': 'loader-evict' },
-    body: JSON.stringify({
-      model: 'mistral-medium-latest',
-      messages: [{ role: 'user', content: 'hello' }],
-    }),
-  })
+  try {
+    const loader = await hooks.auth.loader(async () => ({ type: 'api', key: KEY }))
+    const chat = () => loader.fetch('https://api.mistral.ai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-session-id': 'loader-evict' },
+      body: JSON.stringify({
+        model: 'mistral-medium-latest',
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    })
 
-  const first = await chat()
-  assert.equal(first.status, 200)
-  assert.match(await first.text(), /ok:turn=1/)
+    const first = await chat()
+    assert.equal(first.status, 200)
+    assert.match(await first.text(), /ok:turn=1/)
 
-  billingExpired = true
-  const expired = await hooks.auth.usage(async () => ({ type: 'api', key: KEY }))
-  assert.equal(expired.signIn, 'expired')
+    billingExpired = true
+    const expired = await hooks.auth.usage(async () => ({ type: 'api', key: KEY }))
+    assert.equal(expired.signIn, 'expired')
 
-  const second = await chat()
-  assert.equal(second.status, 200)
-  assert.match(await second.text(), /ok:turn=1/)
+    const second = await chat()
+    assert.equal(second.status, 200)
+    assert.match(await second.text(), /ok:turn=1/)
 
-  const cleanup = await hooks.auth.usage(async () => ({ type: 'api', key: KEY }))
-  assert.equal(cleanup.signIn, 'expired')
+    const cleanup = await hooks.auth.usage(async () => ({ type: 'api', key: KEY }))
+    assert.equal(cleanup.signIn, 'expired')
+  } finally {
+    for (const dir of [vibeHome, sessionsDir]) {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {
+        // the bridge may still be releasing a Windows file handle
+      }
+    }
+  }
 })
 
 test('createAcpFetch rethrows a caller abort but keeps internal errors as JSON', async () => {

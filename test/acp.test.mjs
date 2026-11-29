@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { test } from 'node:test'
@@ -41,14 +41,6 @@ function payload(extra = {}) {
     messages: [{ role: 'user', content: 'hello' }],
     stream: true,
     ...extra,
-  }
-}
-
-function runnerDirs() {
-  try {
-    return new Set(readdirSync(tmpdir()).filter((name) => name.startsWith('magpie-vibe-acp-')))
-  } catch {
-    return new Set()
   }
 }
 
@@ -810,22 +802,23 @@ test('an unusable vibe-acp path surfaces CLI_NOT_FOUND with status 500', async (
 })
 
 test('dispose removes the runner temp dir it created', async () => {
-  const before = runnerDirs()
   const acp = bridge()
-  let during = []
+  let runnerDir
   try {
     const res = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
       session: 'cleanup-1',
       payload: payload(),
     }))
     await res.text()
-    during = [...runnerDirs()].filter((name) => !before.has(name))
-    assert.ok(during.length >= 1, 'expected a runner temp dir while the session is live')
+    const conv = [...acp.conversations.values()][0]
+    runnerDir = conv?.runnerDir
+    assert.ok(runnerDir, 'expected the conversation to own a runner temp dir')
+    assert.ok(existsSync(runnerDir), 'expected the runner temp dir while the session is live')
   } finally {
     await acp.dispose()
   }
-  const after = runnerDirs()
-  for (const name of during) assert.ok(!after.has(name), `runner dir ${name} should be removed on dispose`)
+  assert.ok(runnerDir, 'expected a runner temp dir while the session is live')
+  assert.ok(!existsSync(runnerDir), `runner dir ${runnerDir} should be removed on dispose`)
 })
 
 test('buildChildEnv keeps an explicit noProxy from inheriting host NO_PROXY', () => {
