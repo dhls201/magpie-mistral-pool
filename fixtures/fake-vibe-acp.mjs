@@ -22,6 +22,7 @@ let slowSeq = 0
 let cancelled = false
 const cumulative = { input: 0, output: 0, cached: 0, steps: 0 }
 const pending = new Map()
+const initDelayMs = Number(process.argv.find((arg) => arg.startsWith('--init-delay='))?.split('=')[1]) || 0
 
 function send(value) {
   stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...value })}\n`)
@@ -294,6 +295,7 @@ async function handle(message) {
   if (id === undefined || id === null) return
 
   if (message.method === 'initialize') {
+    if (initDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, initDelayMs))
     send({
       id,
       result: {

@@ -344,6 +344,33 @@ test('ACP does not evict a session that is waiting on a client tool', async () =
   }
 })
 
+test('maxSessions reserves a slot while a session is still opening', async () => {
+  const acp = bridge({
+    maxSessions: 1,
+    vibeAcpArgs: [fake, '--init-delay=150'],
+  })
+  try {
+    const results = await Promise.allSettled([
+      acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+        session: 'opening-1',
+        payload: payload({ stream: false }),
+      })),
+      acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+        session: 'opening-2',
+        payload: payload({ stream: false }),
+      })),
+    ])
+    const fulfilled = results.filter((result) => result.status === 'fulfilled')
+    const rejected = results.filter((result) => result.status === 'rejected')
+    assert.equal(fulfilled.length, 1)
+    assert.equal(rejected.length, 1)
+    assert.equal(rejected[0].reason?.status, 503)
+    assert.equal(rejected[0].reason?.code, 'MAX_SESSIONS')
+  } finally {
+    await acp.dispose()
+  }
+})
+
 test('ACP truncates an oversized tool result before replaying it', async () => {
   const acp = bridge({ relayAfterMs: 30_000 })
   try {

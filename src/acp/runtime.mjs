@@ -128,6 +128,10 @@ function delay(ms) {
   })
 }
 
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw new AcpError('Request aborted', 'ABORTED', 499)
+}
+
 async function waitFor(promise, timeoutMs, signal) {
   let timer
   let onAbort
@@ -248,6 +252,7 @@ class Conversation {
     this.generation = 0
     this.lastUsed = Date.now()
     this.alive = false
+    this.opening = false
   }
 }
 
@@ -653,81 +658,86 @@ export class AcpBridge {
   }
 
   async #open(conv, { model, effort, tools, signal }) {
+    throwIfAborted(signal)
     const maxSessions = Number(this.options.maxSessions) > 0 ? Number(this.options.maxSessions) : DEFAULT_MAX_SESSIONS
     if (this.#liveCount() >= maxSessions && !this.#evictIdle()) {
       throw new AcpError('Too many live Vibe ACP sessions; close one before opening another.', 'MAX_SESSIONS', 503)
     }
-    await this.bridge.start()
-    const binary = resolveVibeAcp(this.options.vibeAcpPath)
-    const root = mkdtempSync(join(tmpdir(), 'magpie-vibe-acp-'))
-    conv.runnerDir = root
-    const vibeHome = join(root, 'vibe_home')
-    const workDir = join(root, 'work')
-    mkdirSync(workDir, { recursive: true })
-    mkdirSync(this.sessionsDir, { recursive: true })
-
-    const serverName = this.serverName
-    const tenantKey = randomBytes(12).toString('hex')
-    const secret = this.bridge.mountSession(tenantKey)
-    conv.serverName = serverName
-    conv.tenantKey = tenantKey
-    conv.tools = tools
-
-    prepareVibeHome({
-      vibeHome,
-      model,
-      effort,
-      serverName,
-      sessionsDir: this.sessionsDir,
-      baseUrl: this.options.baseUrl,
-      sourceHome: this.options.sourceVibeHome,
-    })
-
-    const env = buildChildEnv({
-      vibeHome,
-      apiKey: this.apiKey,
-      proxyUrl: this.options.proxyUrl,
-      noProxy: this.options.noProxy,
-    })
-
-    const args = Array.isArray(this.options.vibeAcpArgs) ? this.options.vibeAcpArgs.map(String) : []
-    const isCmdShim = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)
-    const child = spawn(binary, args, {
-      cwd: workDir,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      ...(isCmdShim ? { shell: true } : {}),
-    })
-    conv.child = child
+    conv.opening = true
+    let binary
     let spawnError = null
-
-    let stderr = ''
-    child.stderr?.setEncoding?.('utf8')
-    child.stderr?.on('data', (value) => {
-      stderr = (stderr + String(value)).slice(-8_192)
-      if (this.#debugEnabled()) this.log?.('debug', `vibe-acp stderr: ${String(value).slice(0, 400)}`)
-    })
-
-    const peer = new JsonRpcPeer(child.stdout, child.stdin, {
-      onNotification: (method, params) => {
-        if (method === 'session/update' && conv.turn) conv.turn.onUpdate(params?.update)
-      },
-      onRequest: (method, params) => this.#permission(conv, method, params),
-      onClose: (error) => {
-        conv.alive = false
-        if (conv.turn && !conv.turn.settled) {
-          conv.turn.fail(new AcpError(`${error.message}${stderr ? `: ${stderr.slice(-300).trim()}` : ''}`, 'ACP_CLOSED', 502))
-        }
-      },
-    })
-    conv.peer = peer
-    child.once('error', (error) => {
-      spawnError = error
-      peer.close(error)
-    })
-
     try {
+      await this.bridge.start()
+      throwIfAborted(signal)
+      binary = resolveVibeAcp(this.options.vibeAcpPath)
+      const root = mkdtempSync(join(tmpdir(), 'magpie-vibe-acp-'))
+      conv.runnerDir = root
+      const vibeHome = join(root, 'vibe_home')
+      const workDir = join(root, 'work')
+      mkdirSync(workDir, { recursive: true })
+      mkdirSync(this.sessionsDir, { recursive: true })
+
+      const serverName = this.serverName
+      const tenantKey = randomBytes(12).toString('hex')
+      const secret = this.bridge.mountSession(tenantKey)
+      conv.serverName = serverName
+      conv.tenantKey = tenantKey
+      conv.tools = tools
+
+      prepareVibeHome({
+        vibeHome,
+        model,
+        effort,
+        serverName,
+        sessionsDir: this.sessionsDir,
+        baseUrl: this.options.baseUrl,
+        sourceHome: this.options.sourceVibeHome,
+      })
+
+      const env = buildChildEnv({
+        vibeHome,
+        apiKey: this.apiKey,
+        proxyUrl: this.options.proxyUrl,
+        noProxy: this.options.noProxy,
+      })
+
+      const args = Array.isArray(this.options.vibeAcpArgs) ? this.options.vibeAcpArgs.map(String) : []
+      const isCmdShim = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)
+      throwIfAborted(signal)
+      const child = spawn(binary, args, {
+        cwd: workDir,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        ...(isCmdShim ? { shell: true } : {}),
+      })
+      conv.child = child
+
+      let stderr = ''
+      child.stderr?.setEncoding?.('utf8')
+      child.stderr?.on('data', (value) => {
+        stderr = (stderr + String(value)).slice(-8_192)
+        if (this.#debugEnabled()) this.log?.('debug', `vibe-acp stderr: ${String(value).slice(0, 400)}`)
+      })
+
+      const peer = new JsonRpcPeer(child.stdout, child.stdin, {
+        onNotification: (method, params) => {
+          if (method === 'session/update' && conv.turn) conv.turn.onUpdate(params?.update)
+        },
+        onRequest: (method, params) => this.#permission(conv, method, params),
+        onClose: (error) => {
+          conv.alive = false
+          if (conv.turn && !conv.turn.settled) {
+            conv.turn.fail(new AcpError(`${error.message}${stderr ? `: ${stderr.slice(-300).trim()}` : ''}`, 'ACP_CLOSED', 502))
+          }
+        },
+      })
+      conv.peer = peer
+      child.once('error', (error) => {
+        spawnError = error
+        peer.close(error)
+      })
+
       await peer.request('initialize', {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
@@ -760,6 +770,8 @@ export class AcpBridge {
         )
       }
       throw error
+    } finally {
+      conv.opening = false
     }
   }
 
@@ -1057,7 +1069,7 @@ export class AcpBridge {
       },
       cancel: (reason) => {
         this.#abandonTurn(conv, turn, reason instanceof Error ? reason.message : 'Client closed the stream')
-        iterator.return?.()
+        Promise.resolve(iterator.return?.()).catch(() => {})
         release()
         onFinish?.()
       },
@@ -1178,6 +1190,7 @@ export class AcpBridge {
     conv.turn = undefined
     conv.activePrompt = undefined
     conv.alive = false
+    conv.opening = false
     if (conv.tenantKey) {
       this.bridge.revokeSession(conv.tenantKey)
       conv.tenantKey = undefined
@@ -1228,10 +1241,14 @@ export class AcpBridge {
     this.lastPrune = now
     this.pruneInFlight = true
     const retentionDays = this.options.sessionRetentionDays === undefined
+      || this.options.sessionRetentionDays === null
+      || (typeof this.options.sessionRetentionDays === 'string' && this.options.sessionRetentionDays.trim() === '')
       ? 30
       : Number(this.options.sessionRetentionDays)
     const days = Number.isFinite(retentionDays) || retentionDays === Infinity ? retentionDays : 30
     const maxEntriesRaw = this.options.maxSavedSessions === undefined
+      || this.options.maxSavedSessions === null
+      || (typeof this.options.maxSavedSessions === 'string' && this.options.maxSavedSessions.trim() === '')
       ? 200
       : Number(this.options.maxSavedSessions)
     const maxEntries = Number.isFinite(maxEntriesRaw) || maxEntriesRaw === Infinity ? maxEntriesRaw : 200
@@ -1245,7 +1262,7 @@ export class AcpBridge {
 
   #liveCount() {
     let count = 0
-    for (const conv of this.conversations.values()) if (conv.alive) count += 1
+    for (const conv of this.conversations.values()) if (conv.alive || conv.opening) count += 1
     return count
   }
 

@@ -2,11 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import plugin, { server, _internal } from '../index.mjs'
 
 const KEY = 'vibe-key-1'
 const RESET = new Date(Date.now() + 5 * 86_400_000).toISOString()
+const here = fileURLToPath(new URL('.', import.meta.url))
+const fake = join(here, '..', 'fixtures', 'fake-vibe-acp.mjs')
 
 const json = (value, status = 200) =>
   new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
@@ -353,6 +356,25 @@ test('createAcpFetch routes chat to ACP, other URLs to the direct fetch, and kee
   assert.ok(seen.includes('https://api.mistral.ai/v1/chat/completions'))
 })
 
+test('createAcpFetch resolves the current bridge for every chat request', async () => {
+  let current = {
+    fetch: async () => new Response('old-bridge', { status: 200 }),
+  }
+  const fetch = _internal.createAcpFetch({
+    getBridge: () => current,
+    fallback: async () => new Response('fallback', { status: 200 }),
+  })
+
+  const first = await fetch('https://api.mistral.ai/v1/chat/completions', { method: 'POST', body: '{}' })
+  assert.equal(await first.text(), 'old-bridge')
+
+  current = {
+    fetch: async () => new Response('new-bridge', { status: 200 }),
+  }
+  const second = await fetch('https://api.mistral.ai/v1/chat/completions', { method: 'POST', body: '{}' })
+  assert.equal(await second.text(), 'new-bridge')
+})
+
 test('provider.models recovers quickly after a transient whoami failure', async () => {
   let whoamiCalls = 0
   const base = mockServer({ planType: 'API' })
@@ -445,6 +467,51 @@ test('a billing 401 clears the whoami cache so models re-verifies immediately', 
 
   await hooks.provider.models({ models: {} }, { auth: { key: KEY } })
   assert.equal(whoamiCalls, 2)
+})
+
+test('a cached ACP loader reopens after its bridge is evicted', async () => {
+  let billingExpired = false
+  const state = mockServer({ planType: 'CHAT' })
+  const fetchImpl = async (input, init) => {
+    const url = new URL(typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input))
+    if (billingExpired && (url.pathname === '/v1/billing/subscription' || url.pathname === '/v1/billing/budget')) {
+      return json({ error: 'unauthorized' }, 401)
+    }
+    return state.fetchImpl(input, init)
+  }
+  const hooks = await server({}, optionsFor(state, {
+    engine: 'acp',
+    vibeAcpPath: process.execPath,
+    vibeAcpArgs: [fake],
+    sourceVibeHome: join(tmpdir(), `magpie-plugin-vibe-home-${process.pid}-${Date.now()}`),
+    sessionsDir: join(tmpdir(), `magpie-plugin-sessions-${process.pid}-${Date.now()}`),
+    proxyUrl: 'none',
+    fetch: fetchImpl,
+  }))
+  const loader = await hooks.auth.loader(async () => ({ type: 'api', key: KEY }))
+  const chat = () => loader.fetch('https://api.mistral.ai/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-session-id': 'loader-evict' },
+    body: JSON.stringify({
+      model: 'mistral-medium-latest',
+      messages: [{ role: 'user', content: 'hello' }],
+    }),
+  })
+
+  const first = await chat()
+  assert.equal(first.status, 200)
+  assert.match(await first.text(), /ok:turn=1/)
+
+  billingExpired = true
+  const expired = await hooks.auth.usage(async () => ({ type: 'api', key: KEY }))
+  assert.equal(expired.signIn, 'expired')
+
+  const second = await chat()
+  assert.equal(second.status, 200)
+  assert.match(await second.text(), /ok:turn=1/)
+
+  const cleanup = await hooks.auth.usage(async () => ({ type: 'api', key: KEY }))
+  assert.equal(cleanup.signIn, 'expired')
 })
 
 test('createAcpFetch rethrows a caller abort but keeps internal errors as JSON', async () => {

@@ -212,6 +212,13 @@ state. A flat cumulative usage snapshot now reports a true zero delta instead
 of echoing the previous turn; idle-bridge LRU eviction shares the same cleanup
 path, and a failed CLI install no longer leaves an abort listener behind.
 
+Since v0.1.8, a cached ACP loader no longer holds a static reference to an
+evicted bridge: every chat request resolves the current bridge and recreates it
+after an idle TTL, LRU eviction or 401, so the loader cannot get stuck on 500.
+`maxSessions` now reserves a slot with `opening` while a child is still in
+`initialize`, so concurrent first opens cannot exceed the limit; the spawn path
+also checks the abort signal first instead of starting a child just to kill it.
+
 ## Troubleshooting
 
 | Symptom | Fix |

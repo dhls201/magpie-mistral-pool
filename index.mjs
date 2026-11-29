@@ -276,7 +276,8 @@ function createPluginFetch({ key, options, transport }) {
   }
 }
 
-function createAcpFetch({ bridge, fallback }) {
+function createAcpFetch({ bridge, getBridge, fallback }) {
+  const resolveBridge = getBridge ?? (typeof bridge === 'function' ? bridge : () => bridge)
   return async function acpFetch(input, init = {}) {
     const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
     const url = request ? request.url : String(input)
@@ -295,7 +296,11 @@ function createAcpFetch({ bridge, fallback }) {
       })
     }
     try {
-      return await bridge.fetch(url, {
+      const activeBridge = await resolveBridge()
+      if (!activeBridge || typeof activeBridge.fetch !== 'function') {
+        throw new Error('No live ACP bridge is available')
+      }
+      return await activeBridge.fetch(url, {
         ...init,
         method,
         body,
@@ -570,6 +575,10 @@ export async function server(input = {}, options = {}) {
               childEnv.ALL_PROXY = resolvedProxy.proxy
             }
             if (resolvedProxy.bypass?.length) childEnv.NO_PROXY = resolvedProxy.bypass.join(',')
+            if (signal?.aborted) {
+              reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+              return
+            }
             let child
             try {
               child = spawn('uv', ['tool', 'install', '--python', '3.14', 'mistral-vibe'], {
@@ -799,7 +808,7 @@ export async function server(input = {}, options = {}) {
           return {
             baseURL: baseUrl,
             apiKey: key,
-            fetch: createAcpFetch({ bridge: acpFor(key), fallback: directFetch }),
+            fetch: createAcpFetch({ getBridge: () => acpFor(key), fallback: directFetch }),
           }
         }
         return {
