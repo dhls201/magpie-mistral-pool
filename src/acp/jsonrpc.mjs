@@ -14,9 +14,10 @@ export class AcpRemoteError extends Error {
 }
 
 export class AcpClosedError extends Error {
-  constructor(message) {
+  constructor(message, cause) {
     super(message)
     this.name = 'AcpClosedError'
+    if (cause !== undefined) this.cause = cause
   }
 }
 
@@ -111,7 +112,7 @@ export class JsonRpcPeer {
     this.closed = error
     for (const [id, pending] of this.pending) {
       this.pending.delete(id)
-      pending.reject(new AcpClosedError(`${pending.method}: ${error.message}`))
+      pending.reject(new AcpClosedError(`${pending.method}: ${error.message}`, error))
     }
     this.handlers.onClose?.(error)
   }

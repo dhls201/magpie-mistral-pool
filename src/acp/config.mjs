@@ -5,6 +5,7 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { lstat, readdir, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { STATIC_VIBE_MODELS } from '../core.mjs'
@@ -238,24 +239,72 @@ export function buildChildEnv({ vibeHome, apiKey, proxyUrl, noProxy, base = proc
   // environment or the Windows settings before it falls back to direct.
   // the tests inject probe so the child env never reads the real registry
   const resolved = resolveProxy(proxyUrl, { noProxy, env: base, probe })
-  // The child (Python httpx) reads both cases; an inherited lowercase
-  // no_proxy would survive the NO_PROXY rewrite below.
-  const inheritedNoProxy = [env.NO_PROXY, env.no_proxy]
   for (const key of [...PROXY_VARS, 'NO_PROXY', 'no_proxy']) delete env[key]
   if (resolved.proxy) {
     env.HTTP_PROXY = resolved.proxy
     env.HTTPS_PROXY = resolved.proxy
     env.ALL_PROXY = resolved.proxy
   }
+  // resolveProxy already folds the environment NO_PROXY/no_proxy into
+  // `bypass` (or honours an explicit noProxy verbatim), so mirror the
+  // plugin's own bypass rules instead of re-adding stale host variables.
   env.NO_PROXY = [
-    ...new Set(
-      [...inheritedNoProxy, noProxy, resolved.bypass.join(','), LOOPBACK_NO_PROXY]
-        .flatMap((item) => parseNoProxy(item)),
-    ),
+    ...new Set([
+      ...resolved.bypass,
+      ...parseNoProxy(LOOPBACK_NO_PROXY),
+    ]),
   ].join(',')
   env.VIBE_HOME = vibeHome
   env.MISTRAL_API_KEY = apiKey
   return env
+}
+
+/**
+ * Roll the persistent session-log directory so it cannot grow without bound.
+ * Keeps the newest `maxEntries` entries and drops anything older than
+ * `maxAgeMs`; the directory root is never removed and a single locked entry
+ * (Windows EBUSY/EPERM while a child is writing) is skipped without aborting
+ * the rest of the sweep.
+ */
+export async function pruneSessionsDir(sessionsDir, {
+  maxAgeMs = 0,
+  maxEntries = 0,
+  logger,
+  remove = rm,
+} = {}) {
+  if (!sessionsDir) return { removed: 0 }
+  let entries
+  try {
+    entries = await readdir(sessionsDir, { withFileTypes: true })
+  } catch {
+    return { removed: 0 }
+  }
+  const items = []
+  for (const entry of entries) {
+    const full = join(sessionsDir, entry.name)
+    try {
+      const info = await lstat(full)
+      items.push({ name: entry.name, full, mtimeMs: info.mtimeMs })
+    } catch {
+      // entry vanished or is unreadable; nothing to prune this round
+    }
+  }
+  items.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const now = Date.now()
+  let removed = 0
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]
+    const tooMany = maxEntries > 0 && index >= maxEntries
+    const tooOld = maxAgeMs > 0 && now - item.mtimeMs > maxAgeMs
+    if (!tooMany && !tooOld) continue
+    try {
+      await remove(item.full, { recursive: true, force: true })
+      removed += 1
+    } catch (error) {
+      logger?.('debug', `session GC skipped ${item.name}: ${error?.code ?? error}`)
+    }
+  }
+  return { removed }
 }
 
 export function resolveVibeAcp(explicit) {

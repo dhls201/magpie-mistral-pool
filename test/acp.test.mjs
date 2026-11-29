@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { AcpBridge } from '../src/acp/runtime.mjs'
-import { buildChildEnv, prepareVibeHome, stableSessionsDir } from '../src/acp/config.mjs'
+import { buildChildEnv, prepareVibeHome, pruneSessionsDir, stableSessionsDir } from '../src/acp/config.mjs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
 const fake = join(here, '..', 'fixtures', 'fake-vibe-acp.mjs')
@@ -41,6 +41,14 @@ function payload(extra = {}) {
     messages: [{ role: 'user', content: 'hello' }],
     stream: true,
     ...extra,
+  }
+}
+
+function runnerDirs() {
+  try {
+    return new Set(readdirSync(tmpdir()).filter((name) => name.startsWith('magpie-vibe-acp-')))
+  } catch {
+    return new Set()
   }
 }
 
@@ -665,5 +673,203 @@ test('ACP recycles the child if an abandoned prompt fails to settle in time', as
     assert.equal(acp.stats.live, 1)
   } finally {
     await acp.dispose()
+  }
+})
+
+test('non-streaming tool continuation releases the lock when the caller aborts', async () => {
+  const acp = bridge({ relayAfterMs: 30_000 })
+  try {
+    const tool = {
+      type: 'function',
+      function: {
+        name: 'read',
+        description: 'Read a file',
+        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+      },
+    }
+    const first = payload({ messages: [{ role: 'user', content: 'TRIGGER_TOOL' }], tools: [tool] })
+    const res1 = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({ session: 'cont-abort-1', payload: first }))
+    const text1 = await res1.text()
+    const id = /"tool_calls":\[\{"index":0,"id":"(call_[^"]+)"/.exec(text1)?.[1]
+    assert.ok(id, text1)
+
+    const abortCtl = new AbortController()
+    abortCtl.abort(new DOMException('cancelled', 'AbortError'))
+    const second = payload({
+      messages: [
+        { role: 'user', content: 'TRIGGER_TOOL' },
+        { role: 'assistant', content: null, tool_calls: [{ id, type: 'function', function: { name: 'read', arguments: '{"path":"a.txt"}' } }] },
+        { role: 'tool', tool_call_id: id, content: 'DONE' },
+      ],
+      tools: [tool],
+      stream: false,
+    })
+    await assert.rejects(
+      acp.fetch('https://api.mistral.ai/v1/chat/completions', {
+        ...request({ session: 'cont-abort-1', payload: second }),
+        signal: abortCtl.signal,
+      }),
+      (error) => error?.code === 'ABORTED',
+    )
+    assert.equal(acp.stats.activeRequests, 0)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('non-streaming tool park keeps the streamed usage', async () => {
+  const acp = bridge({ relayAfterMs: 30_000 })
+  try {
+    const tool = {
+      type: 'function',
+      function: {
+        name: 'read',
+        description: 'Read a file',
+        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+      },
+    }
+    const res = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'park-usage-1',
+      payload: payload({ messages: [{ role: 'user', content: 'TRIGGER_TOOL' }], tools: [tool], stream: false }),
+    }))
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.choices[0].finish_reason, 'tool_calls')
+    assert.equal(body.usage.prompt_tokens, 100)
+    assert.equal(body.usage.completion_tokens, 2)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('cancelling the stream abandons the turn instead of leaving the bridge busy', async () => {
+  const acp = bridge({ firstOutputMs: 60_000, idleMs: 60_000 })
+  try {
+    const res = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'a3-cancel-1',
+      payload: payload({ messages: [{ role: 'user', content: 'TRIGGER_SLOW IGNORE_CANCEL' }] }),
+    }))
+    const reader = res.body.getReader()
+    await reader.read()
+    await reader.cancel(new Error('client went away'))
+    assert.equal(acp.stats.activeRequests, 0)
+    assert.equal(acp.isBusy(), false)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('an unusable vibe-acp path surfaces CLI_NOT_FOUND with status 500', async () => {
+  const acp = new AcpBridge({
+    apiKey: 'test-key',
+    options: {
+      vibeAcpPath: join(tmpdir(), 'magpie-definitely-missing-vibe-acp'),
+      vibeAcpArgs: [],
+      sourceVibeHome: emptyHome,
+      sessionsDir: join(tmpdir(), 'magpie-acp-cli-sessions'),
+      firstOutputMs: 3_000,
+      idleMs: 3_000,
+    },
+  })
+  try {
+    await assert.rejects(
+      acp.fetch('https://api.mistral.ai/v1/chat/completions', request({ session: 'cli-1', payload: payload() })),
+      (error) => error?.status === 500 && error?.code === 'CLI_NOT_FOUND' && /vibe-acp/.test(error.message),
+    )
+    assert.equal(acp.stats.conversations, 0)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('dispose removes the runner temp dir it created', async () => {
+  const before = runnerDirs()
+  const acp = bridge()
+  let during = []
+  try {
+    const res = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'cleanup-1',
+      payload: payload(),
+    }))
+    await res.text()
+    during = [...runnerDirs()].filter((name) => !before.has(name))
+    assert.ok(during.length >= 1, 'expected a runner temp dir while the session is live')
+  } finally {
+    await acp.dispose()
+  }
+  const after = runnerDirs()
+  for (const name of during) assert.ok(!after.has(name), `runner dir ${name} should be removed on dispose`)
+})
+
+test('buildChildEnv keeps an explicit noProxy from inheriting host NO_PROXY', () => {
+  const env = buildChildEnv({
+    vibeHome: join(tmpdir(), 'magpie-acp-proxy-explicit-noproxy'),
+    apiKey: 'test-key',
+    proxyUrl: 'http://127.0.0.1:1080',
+    noProxy: 'only.example',
+    base: { NO_PROXY: 'leaked.example', no_proxy: 'leaked2.example' },
+  })
+  const bypass = env.NO_PROXY.split(',')
+  assert.ok(bypass.includes('only.example'), env.NO_PROXY)
+  assert.ok(!bypass.includes('leaked.example'), env.NO_PROXY)
+  assert.ok(!bypass.includes('leaked2.example'), env.NO_PROXY)
+  for (const host of ['localhost', '127.0.0.1', '::1']) assert.ok(bypass.includes(host), env.NO_PROXY)
+})
+
+test('pruneSessionsDir drops aged and surplus session entries but keeps the root', async () => {
+  const dir = join(tmpdir(), `magpie-prune-${process.pid}-${Date.now()}`)
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(dir, { recursive: true })
+  const nowSec = Date.now() / 1000
+  const ages = { old: 40 * 86400, mid: 20 * 86400, new1: 0, new2: 0 }
+  for (const [name, age] of Object.entries(ages)) {
+    const full = join(dir, name)
+    mkdirSync(full, { recursive: true })
+    writeFileSync(join(full, 'session.json'), '{}')
+    utimesSync(full, nowSec - age, nowSec - age)
+  }
+  try {
+    const byAge = await pruneSessionsDir(dir, { maxAgeMs: 30 * 86400 * 1000, maxEntries: 0 })
+    assert.equal(byAge.removed, 1)
+    assert.ok(!existsSync(join(dir, 'old')))
+    assert.ok(existsSync(dir), 'the sessions root must survive')
+    assert.ok(existsSync(join(dir, 'mid')))
+
+    const byCount = await pruneSessionsDir(dir, { maxAgeMs: 0, maxEntries: 2 })
+    assert.equal(byCount.removed, 1)
+    assert.ok(!existsSync(join(dir, 'mid')))
+    assert.ok(existsSync(join(dir, 'new1')))
+    assert.ok(existsSync(join(dir, 'new2')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('pruneSessionsDir skips a locked entry and keeps pruning the rest', async () => {
+  const dir = join(tmpdir(), `magpie-prune-busy-${process.pid}-${Date.now()}`)
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(dir, { recursive: true })
+  const nowSec = Date.now() / 1000
+  const ages = { keep: 0, b1: 10 * 86400, b2: 20 * 86400 }
+  for (const [name, age] of Object.entries(ages)) {
+    const full = join(dir, name)
+    mkdirSync(full, { recursive: true })
+    writeFileSync(join(full, 'session.json'), '{}')
+    utimesSync(full, nowSec - age, nowSec - age)
+  }
+  const busy = new Error('locked')
+  busy.code = 'EBUSY'
+  const remove = async (target, options) => {
+    if (basename(target) === 'b1') throw busy
+    return rmSync(target, options)
+  }
+  try {
+    const result = await pruneSessionsDir(dir, { maxAgeMs: 0, maxEntries: 1, remove })
+    assert.equal(result.removed, 1)
+    assert.ok(existsSync(join(dir, 'keep')))
+    assert.ok(existsSync(join(dir, 'b1')), 'the locked entry must survive the sweep')
+    assert.ok(!existsSync(join(dir, 'b2')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })

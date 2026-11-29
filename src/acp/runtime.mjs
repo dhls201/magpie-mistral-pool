@@ -4,7 +4,7 @@
 
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { JsonRpcPeer } from './jsonrpc.mjs'
@@ -13,6 +13,7 @@ import {
   buildChildEnv,
   killTree,
   prepareVibeHome,
+  pruneSessionsDir,
   resolveEffort,
   resolveModelSpec,
   resolveVibeAcp,
@@ -44,7 +45,7 @@ const DEFAULT_MAX_SESSIONS = 4
 const MAX_TOOL_TEXT_BYTES = 256 * 1024
 const PARK_SETTLE_MS = 150
 const AWAIT_TOOL = 'magpie_await_result'
- const SOFT_REPLAY_NOTE = '<magpie_note>\nThe client rewrote this conversation history (context compaction). The transcript below is the full authoritative history for this session.\n</magpie_note>'
+const SOFT_REPLAY_NOTE = '<magpie_note>\nThe client rewrote this conversation history (context compaction). The transcript below is the full authoritative history for this session.\n</magpie_note>'
 
 class AcpError extends Error {
   constructor(message, code = 'PROVIDER_ERROR', status = 500) {
@@ -59,6 +60,7 @@ class Queue {
   constructor() {
     this.items = []
     this.waiters = []
+    this.closed = false
   }
 
   push(item) {
@@ -74,7 +76,15 @@ class Queue {
     return this.items[0]
   }
 
+  close() {
+    this.closed = true
+    const waiters = this.waiters
+    this.waiters = []
+    for (const wake of waiters) wake(false)
+  }
+
   async wait(signal, timeoutMs) {
+    if (this.closed) return false
     if (this.items.length > 0) return true
     if (signal?.aborted) return false
     return new Promise((resolve) => {
@@ -85,13 +95,13 @@ class Queue {
         done = true
         if (timer !== undefined) clearTimeout(timer)
         signal?.removeEventListener('abort', onAbort)
-        const index = this.waiters.indexOf(onItem)
+        const index = this.waiters.indexOf(wake)
         if (index >= 0) this.waiters.splice(index, 1)
         resolve(ok)
       }
-      const onItem = () => settle(true)
+      const wake = (ok) => settle(ok)
       const onAbort = () => settle(false)
-      this.waiters.push(onItem)
+      this.waiters.push(wake)
       signal?.addEventListener('abort', onAbort, { once: true })
       if (timeoutMs > 0) {
         timer = setTimeout(() => settle(false), timeoutMs)
@@ -147,7 +157,6 @@ class Turn {
     this.finished = false
     this.settled = false
     this.produced = false
-    this.nextCall = 0
     this.usage = undefined
     this.aborted = false
   }
@@ -201,6 +210,7 @@ class Turn {
 
   abandon(reason) {
     this.aborted = true
+    this.events.close()
     for (const call of this.calls.values()) {
       call.result.resolve({ content: [{ type: 'text', text: reason }], isError: true })
     }
@@ -241,14 +251,74 @@ function installExitHook() {
   exitHook = true
   process.once('exit', () => {
     for (const bridge of live) {
-      for (const conv of bridge.conversations.values()) killTree(conv.child, { force: true })
+      for (const conv of bridge.conversations.values()) {
+        killTree(conv.child, { force: true })
+        removeRunnerDir(conv.runnerDir)
+        conv.runnerDir = undefined
+      }
     }
   })
+}
+
+let orphanCleanupScheduled = false
+
+function removeRunnerDir(dir) {
+  if (!dir) return
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  } catch {
+    // vibe-acp may still hold a file; the OS temp cleaner sweeps leftovers
+  }
+}
+
+function liveRunnerDirs() {
+  const dirs = new Set()
+  for (const bridge of live) {
+    for (const conv of bridge.conversations.values()) {
+      if (conv.runnerDir) dirs.add(conv.runnerDir)
+    }
+  }
+  return dirs
+}
+
+function scheduleOrphanRunnerCleanup() {
+  if (orphanCleanupScheduled) return
+  orphanCleanupScheduled = true
+  const timer = setTimeout(() => {
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000
+    const liveDirs = liveRunnerDirs()
+    let entries
+    try {
+      entries = readdirSync(tmpdir(), { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith('magpie-vibe-acp-')) continue
+      const full = join(tmpdir(), entry.name)
+      if (liveDirs.has(full)) continue
+      try {
+        if (statSync(full).mtimeMs < cutoff) removeRunnerDir(full)
+      } catch {
+        // entry vanished or is locked; leave it for the next run
+      }
+    }
+  }, 1_000)
+  timer.unref?.()
 }
 
 function mapError(error) {
   if (error instanceof AcpError) return error
   if (error?.code === 'REPLAY_OVERFLOW') return new AcpError(error.message, 'REPLAY_OVERFLOW', 413)
+  if (error?.code === 'CLI_NOT_FOUND') return new AcpError(String(error.message ?? error), 'CLI_NOT_FOUND', 500)
+  if (
+    error?.code === 'ENOENT'
+    || error?.code === 'EACCES'
+    || error?.cause?.code === 'ENOENT'
+    || error?.cause?.code === 'EACCES'
+  ) {
+    return new AcpError(String(error.message ?? error), 'CLI_NOT_FOUND', 500)
+  }
   const rpc = error?.rpc
   const code = Number(rpc?.code)
   const message = String(rpc?.message ?? error?.message ?? error ?? 'Mistral Vibe ACP failed')
@@ -277,7 +347,8 @@ export class AcpBridge {
     this.conversations = new Map()
     this.mutexes = new Map()
     this.activeRequests = 0
-    this.waiting = []
+    this.lastPrune = Date.now()
+    this.pruneInFlight = false
     this.bridge = new McpBridge({
       listTools: (tenantKey) => this.#listTools(tenantKey),
       callTool: (request) => this.#callTool(request),
@@ -294,6 +365,15 @@ export class AcpBridge {
       live: [...this.conversations.values()].filter((conv) => conv.alive).length,
       activeRequests: this.activeRequests,
     }
+  }
+
+  isBusy() {
+    if (this.activeRequests > 0) return true
+    for (const conv of this.conversations.values()) {
+      if (conv.turn?.pendingCalls.size > 0) return true
+      if (conv.turn && !conv.turn.settled && !conv.turn.finished) return true
+    }
+    return false
   }
 
   async dispose() {
@@ -353,7 +433,7 @@ export class AcpBridge {
         if (same && historyPrefixIntact(conv.knownDigests, split.messages) && this.#deliverToolResults(conv, split.messages)) {
           conv.prevDigests = conv.knownDigests
           conv.knownDigests = split.messages.map(digestMessage)
-          return this.#response(conv, conv.turn, request, { signal, release })
+          return await this.#response(conv, conv.turn, request, { signal, release })
         }
         this.#reset(conv)
       } else if (conv.turn) {
@@ -408,8 +488,14 @@ export class AcpBridge {
     } catch (error) {
       release()
       if (conv) {
-        if (this.#isFatal(error)) this.#reset(conv)
-        else this.#abandonTurn(conv, conv.turn, 'The request failed; the session stays warm for a retry.')
+        if (this.#isFatal(error)) {
+          this.#reset(conv)
+          if (this.conversations.get(key) === conv && !conv.alive && !conv.turn) {
+            this.conversations.delete(key)
+          }
+        } else {
+          this.#abandonTurn(conv, conv.turn, 'The request failed; the session stays warm for a retry.')
+        }
       }
       throw mapError(error)
     }
@@ -516,13 +602,16 @@ export class AcpBridge {
     })
 
     const args = Array.isArray(this.options.vibeAcpArgs) ? this.options.vibeAcpArgs.map(String) : []
+    const isCmdShim = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)
     const child = spawn(binary, args, {
       cwd: workDir,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      ...(isCmdShim ? { shell: true } : {}),
     })
     conv.child = child
+    let spawnError = null
 
     let stderr = ''
     child.stderr?.setEncoding?.('utf8')
@@ -544,7 +633,10 @@ export class AcpBridge {
       },
     })
     conv.peer = peer
-    child.once('error', (error) => peer.close(error))
+    child.once('error', (error) => {
+      spawnError = error
+      peer.close(error)
+    })
 
     try {
       await peer.request('initialize', {
@@ -568,8 +660,16 @@ export class AcpBridge {
       conv.model = model
       conv.effort = effort
       conv.alive = true
+      scheduleOrphanRunnerCleanup()
     } catch (error) {
       this.#reset(conv)
+      if (spawnError && (spawnError.code === 'ENOENT' || spawnError.code === 'EACCES')) {
+        throw new AcpError(
+          `vibe-acp executable "${binary}" could not be started (${spawnError.code}). Install the Mistral Vibe CLI (uv tool install --python 3.14 mistral-vibe) or configure options.vibeAcpPath.`,
+          'CLI_NOT_FOUND',
+          500,
+        )
+      }
       throw error
     }
   }
@@ -845,7 +945,7 @@ export class AcpBridge {
   async #nextEvent(turn, signal, timeoutMs = this.#firstOutputMs()) {
     const ready = await turn.events.wait(signal, timeoutMs)
     if (!ready) {
-      if (signal?.aborted) throw new AcpError('Request aborted', 'ABORTED', 499)
+      if (signal?.aborted || turn.aborted) throw new AcpError('Request aborted', 'ABORTED', 499)
       throw new AcpError('Vibe ACP did not answer in time', 'TIMEOUT', 504)
     }
     return turn.events.shift()
@@ -874,14 +974,6 @@ export class AcpBridge {
   }
 
   async *#chunks(turn, first, { id, model, signal, release, onFinish, conv }) {
-    let openText = false
-    let openReasoning = false
-    const closeBlocks = function* () {
-      if (openText || openReasoning) {
-        openText = false
-        openReasoning = false
-      }
-    }
     const emit = function* (delta) {
       yield sse(chunk({ id, model, delta }))
     }
@@ -893,13 +985,10 @@ export class AcpBridge {
         if (!event) event = await this.#nextEvent(turn, signal, timeoutMs)
         timeoutMs = this.#idleMs()
         if (event.kind === 'text') {
-          openText = true
           yield* emit({ content: event.text })
         } else if (event.kind === 'thought') {
-          openReasoning = true
           yield* emit({ reasoning_content: event.text })
         } else if (event.kind === 'park') {
-          yield* closeBlocks()
           const batch = [event.call]
           while (await turn.events.wait(signal, PARK_SETTLE_MS)) {
             const next = turn.events.peek()
@@ -934,7 +1023,6 @@ export class AcpBridge {
           yield 'data: [DONE]\n\n'
           return
         } else if (event.kind === 'done') {
-          yield* closeBlocks()
           turn.finished = true
           const reason = event.result?.stopReason ?? 'end_turn'
           if (reason === 'end_turn') {
@@ -986,7 +1074,7 @@ export class AcpBridge {
           conv.issuedIds.add(call.id)
           toolCalls.push(call)
         }
-        return { text, reasoning, toolCalls, park: true, usage }
+        return { text, reasoning, toolCalls, park: true, usage: turn.usage }
       } else if (event.kind === 'done') {
         turn.finished = true
         usage = event.result?.usage
@@ -1026,11 +1114,7 @@ export class AcpBridge {
     conv.issuedIds.clear()
     conv.tools = []
     if (conv.runnerDir) {
-      try {
-        rmSync(conv.runnerDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-      } catch {
-        // Vibe may still hold a file; the OS temp cleaner gets it later
-      }
+      removeRunnerDir(conv.runnerDir)
       conv.runnerDir = undefined
     }
   }
@@ -1046,6 +1130,29 @@ export class AcpBridge {
         this.conversations.delete(key)
       }
     }
+    this.#maybePruneSessions()
+  }
+
+  #maybePruneSessions() {
+    if (this.pruneInFlight) return
+    const now = Date.now()
+    if (now - this.lastPrune < 60 * 60 * 1_000) return
+    this.lastPrune = now
+    this.pruneInFlight = true
+    const retentionDays = this.options.sessionRetentionDays === undefined
+      ? 30
+      : Number(this.options.sessionRetentionDays)
+    const days = Number.isFinite(retentionDays) || retentionDays === Infinity ? retentionDays : 30
+    const maxEntriesRaw = this.options.maxSavedSessions === undefined
+      ? 200
+      : Number(this.options.maxSavedSessions)
+    const maxEntries = Number.isFinite(maxEntriesRaw) || maxEntriesRaw === Infinity ? maxEntriesRaw : 200
+    const maxAgeMs = days > 0 ? days * 24 * 60 * 60 * 1_000 : 0
+    pruneSessionsDir(this.sessionsDir, { maxAgeMs, maxEntries, logger: this.log })
+      .catch(() => undefined)
+      .finally(() => {
+        this.pruneInFlight = false
+      })
   }
 
   #liveCount() {

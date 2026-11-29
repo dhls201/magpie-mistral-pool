@@ -132,6 +132,16 @@ async function prompt(rpcId, params) {
       sessionId: 'fake-session',
       update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'calling tool' } },
     })
+    notify('session/update', {
+      sessionId: 'fake-session',
+      update: {
+        sessionUpdate: 'usage_update',
+        used: 100,
+        size: 1_048_576,
+        _meta: { promptTokens: 100, completionTokens: 2, cachedTokens: 0 },
+      },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
     let result = await mcpCall('read', { path: 'hello.txt' })
     let value = result?.content?.[0]?.text ?? ''
     let relayed = false
