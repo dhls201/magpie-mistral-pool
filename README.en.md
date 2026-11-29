@@ -95,17 +95,20 @@ How the bridge works:
 | `providerId` | `mistral-vibe` | provider id; use it to tell two entries apart |
 | `providerName` | derived from engine | name shown in the panel |
 | `proxyUrl` | empty (auto-detect) | outbound proxy: URL / `system` / `none`; also handed to the ACP child |
-| `noProxy` | empty (reads `NO_PROXY`) | extra direct-connect exceptions, comma separated, `*` / `.domain` / CIDR supported |
+| `noProxy` | empty (reads `NO_PROXY`) | direct-connect exceptions, comma separated, `*` / `.domain` / CIDR supported; an explicit list overrides the host `NO_PROXY`/`no_proxy` and is mirrored into the ACP child |
 | `vibeAcpPath` | `PATH` (via `where.exe` on Windows) | pin `vibe-acp` explicitly |
 | `vibeAcpArgs` | `[]` | test-only wrapper args, used with `vibeAcpPath` |
 | `maxSessions` | 4 | concurrent ACP sessions per bridge |
 | `maxBridges` | 4 | per-key bridge instances; idle ones are reclaimed LRU |
+| `bridgeTtlMs` | 1800000 | recycle a fully idle bridge (no active request/session) after this long; `0` or `false` disables |
 | `relayAfterMs` | 45000 | when a tool call turns into a relay notice |
 | `sessionTtlMs` | 600000 | idle session expiry |
 | `sessionsDir` | derived from the key hash | ACP session storage base directory; the actual root is derived per key as `<base>/<keyId>/sessions` (default `~/.magpie-mistral-pool/<keyId>/sessions`); it determines the plugin paths inside the system prompt, so keep it stable |
+| `sessionRetentionDays` | 30 | prune stored sessions whose mtime is older than N days (`0` disables) |
+| `maxSavedSessions` | 200 | keep only the newest N stored session entries (`0` disables) |
 | `firstOutputMs` | 720000 | first-byte budget |
 | `idleMs` | 300000 | idle budget between stream chunks |
-| `includeApiSurface` | `false` | also expose `codestral` / `ministral` / `pixtral` |
+| `includeApiSurface` | `false` | also expose `codestral` / `ministral` / `pixtral`; also togglable live via the Magpie panel's `Show API-surface models` option |
 
 Environment: `VIBE_ACP_CMD` overrides the `vibe-acp` command; `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` take part in the proxy lookup described under *Proxy*.
 
@@ -189,6 +192,19 @@ fit the 1 MiB prompt budget on the incremental path is refused with 413
 REPLAY_OVERFLOW too — the same policy as the replay path, no more silent
 truncation.
 
+Since v0.1.6, a 60 s compaction loop that could pin a client at ~90% context is
+fixed. `prompt_tokens` is now reported as a **per-turn delta** (subtracting the
+conversation baseline, with a compatibility path for non-cumulative mocks), so
+`vibe-acp`'s session-lifetime totals are no longer reported as one request and
+can no longer inflate past the client's `auto_compact_token_limit`. At the same
+time, `tools: []` requests (e.g. Codex's `kind=compact`) run on a separate
+`plain` conversation lane, so compaction no longer tears down the warm main
+`vibe-acp` child — returning to the main lane then hits v0.1.4's warm replay as
+intended. This release also completes lifecycle management (runner temp dirs
+cleaned on exit/error/next start, session storage auto-rotation, idle-bridge TTL
+recycling), host `AbortSignal` propagation, and Magpie-native `auth.options`,
+`auth.cli` detection/install guidance and a static-model fallback marker.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -209,7 +225,7 @@ truncation.
 - No User-Agent spoofing, no client fingerprint emulation, no multi-key rotation; accounts and rotation stay in Magpie's own features.
 - Outbound headers go through a whitelist, so unrelated host headers never leak upstream.
 - Only `billing` and `whoami` are read; no quota is cached locally.
-- Each ACP child's runtime `VIBE_HOME` is removed on exit (`taskkill /T` as the Windows fallback); the session storage root persists, keyed under `~/.magpie-mistral-pool/<keyId>/sessions` — it holds the CLI's own session records only, never credentials.
+- Each ACP child's runtime temp dir (`VIBE_HOME` / runner) is removed on exit, on error reset and on the next start (with `taskkill /T` as the Windows fallback and a sweep of orphaned dirs older than 24 h); the session storage root is keyed under `~/.magpie-mistral-pool/<keyId>/sessions` — it holds the CLI's own session records only, never credentials, and auto-rotates per `sessionRetentionDays` / `maxSavedSessions`.
 
 ## Tests
 

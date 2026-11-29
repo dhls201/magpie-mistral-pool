@@ -93,17 +93,20 @@ vibe-acp --version
 | `providerId` | `mistral-vibe` | provider id，双入口时用它区分 |
 | `providerName` | 按引擎推导 | 面板上显示的名字 |
 | `proxyUrl` | 空（自动探测） | 出站代理：URL / `system` / `none`，同时下发给 ACP 子进程 |
-| `noProxy` | 空（读 `NO_PROXY`） | 额外的直连例外，逗号分隔，支持 `*`、`.domain`、CIDR |
+| `noProxy` | 空（读 `NO_PROXY`） | 直连例外，逗号分隔，支持 `*`、`.domain`、CIDR；显式填写时覆盖宿主 `NO_PROXY`/`no_proxy`，并同步下发 ACP 子进程 |
 | `vibeAcpPath` | 走 `PATH`（Windows 用 `where.exe` 找） | 显式指定 `vibe-acp` |
 | `vibeAcpArgs` | `[]` | 仅供测试用包装器，需与 `vibeAcpPath` 一起用 |
 | `maxSessions` | 4 | 单个桥里并发的 ACP 会话上限 |
 | `maxBridges` | 4 | 按 key 区分的桥实例上限，LRU 回收空闲桥 |
+| `bridgeTtlMs` | 1800000 | 空闲桥整体回收阈值：无活跃请求/会话且闲置超过该时长即销毁（0 或 false 关闭） |
 | `relayAfterMs` | 45000 | 多久后转为 relay 提示 |
 | `sessionTtlMs` | 600000 | 会话空闲多久回收 |
 | `sessionsDir` | 按 key 哈希派生 | ACP 会话存储基目录，实际存储根为 `<基目录>/<keyId>/sessions`（默认 `~/.magpie-mistral-pool/<keyId>/sessions`）；它决定系统提示词里的插件路径，运行期间保持稳定 |
+| `sessionRetentionDays` | 30 | 会话存储按 mtime 清理超过 N 天的历史条目（0 关闭） |
+| `maxSavedSessions` | 200 | 会话存储最多保留最新 N 条记录（0 关闭） |
 | `firstOutputMs` | 720000 | 首字节预算 |
 | `idleMs` | 300000 | 流式 chunk 之间的空闲预算 |
-| `includeApiSurface` | `false` | 是否放出 `codestral` / `ministral` / `pixtral` |
+| `includeApiSurface` | `false` | 是否放出 `codestral` / `ministral` / `pixtral`；也可在 Magpie 面板的 `Show API-surface models` 开关实时切换 |
 
 环境变量：`VIBE_ACP_CMD` 覆盖 `vibe-acp` 命令；`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` 参与下面的代理自动探测。
 
@@ -181,6 +184,14 @@ CONTEXT_WINDOW / -31004）时自动冷重建干净的子进程，不再在满载
 死循环；增量续跑路径里放不进 1 MiB 提示预算的单条超长消息同样返回 413
 REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
 
+从 v0.1.6 起，修复了会让客户端在约 90% 上下文附近反复 60 s 压缩的死循环。`prompt_tokens`
+改为按**单回合增量**核算（扣除会话累计基线，并对非累计 mock 保持兼容），不再把 `vibe-acp`
+的整条会话账单当成单次请求，虚报撞破客户端的 `auto_compact_token_limit`；同时 `tools: []`
+的无工具请求（如 Codex 的 `kind=compact`）走独立 `plain` 会话车道，压缩不再杀掉温热的主
+`vibe-acp` 子进程，压缩后回到主车道时 v0.1.4 的温热重放得以真正命中。本版还补齐了完整生命周期
+（子进程临时目录退出/异常清理、会话存储自动轮换、空闲桥 TTL 回收）、宿主 `AbortSignal`
+全链路透传，以及 Magpie 原生 `auth.options` 开关、`auth.cli` 检测/安装引导与静态模型回退标记。
+
 ## 排错
 
 | 现象 | 处理 |
@@ -201,7 +212,7 @@ REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
 - 不伪造 User-Agent、不模拟客户端指纹、不做多 key 轮换；多账号与轮换交给 Magpie 原生能力。
 - 出站请求头走白名单清洗，只保留必要字段，不透传宿主的杂项头。
 - 只读 `billing` / `whoami`，不在本地落额度缓存。
-- ACP 子进程的运行时 `VIBE_HOME` 退出即清理（Windows 走 `taskkill /T` 兜底）；会话存储根是持久的，按 key 隔离在 `~/.magpie-mistral-pool/<keyId>/sessions`，只含 CLI 自身的会话记录，不含凭证。
+- ACP 子进程的运行时临时目录（`VIBE_HOME` / runner）在退出、异常重置与下次启动时清理（Windows 走 `taskkill /T` 兜底，并清扫超过 24 h 的孤立目录）；会话存储根按 key 隔离在 `~/.magpie-mistral-pool/<keyId>/sessions`，只含 CLI 自身的会话记录、不含凭证，并按 `sessionRetentionDays` / `maxSavedSessions` 自动轮换。
 
 ## 测试
 
