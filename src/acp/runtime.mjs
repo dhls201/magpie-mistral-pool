@@ -244,7 +244,6 @@ class Conversation {
     this.fingerprint = undefined
     this.knownDigests = undefined
     this.prevDigests = undefined
-    this.issuedIds = new Set()
     this.tools = []
     this.turn = undefined
     this.activePrompt = undefined
@@ -516,7 +515,6 @@ export class AcpBridge {
 
       conv.prevDigests = conv.knownDigests
       conv.knownDigests = split.messages.map(digestMessage)
-      conv.issuedIds.clear()
       conv.turn = undefined
       const turn = new Turn(conv.tag, ++conv.generation)
       conv.turn = turn
@@ -1102,7 +1100,6 @@ export class AcpBridge {
           for (let index = 0; index < batch.length; index += 1) {
             const call = batch[index]
             turn.pendingCalls.set(call.id, call)
-            conv.issuedIds.add(call.id)
             yield sse(chunk({
               id,
               model,
@@ -1170,7 +1167,6 @@ export class AcpBridge {
         }
         for (const call of batch) {
           turn.pendingCalls.set(call.id, call)
-          conv.issuedIds.add(call.id)
           toolCalls.push(call)
         }
         return { text, reasoning, toolCalls, park: true, usage: this.#takeTurnUsage(conv, turn, turn.usage) }
@@ -1212,7 +1208,6 @@ export class AcpBridge {
     conv.knownDigests = undefined
     conv.prevDigests = undefined
     conv.reportedUsage = { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, steps: -1 }
-    conv.issuedIds.clear()
     conv.tools = []
     if (conv.runnerDir) {
       removeRunnerDir(conv.runnerDir)

@@ -49,6 +49,9 @@ const EXCHANGE_MAX_ATTEMPTS = 6
 const SIGN_IN_TTL_MS = 10 * 60 * 1_000
 const KEY_TYPE_TTL_MS = 10 * 60 * 1_000
 const WORKSPACE_NOT_ELIGIBLE_CODE = 9004
+// The side-by-side direct entry keeps its documented name; any further direct
+// entry appends its provider id so two ids never render the same label.
+const API_PROVIDER = `${PROVIDER}-api`
 
 const keyOf = (auth) => auth?.key || auth?.access || ''
 
@@ -627,7 +630,9 @@ export async function server(input = {}, options = {}) {
             ? (providerId === PROVIDER ? 'Mistral Vibe (ACP · $300)' : `Mistral Vibe (ACP · ${providerId})`)
             : providerId === PROVIDER
               ? 'Mistral Vibe'
-              : 'Mistral Vibe (API)'),
+              : providerId === API_PROVIDER
+                ? 'Mistral Vibe (API)'
+                : `Mistral Vibe (API · ${providerId})`),
         npm: '@ai-sdk/openai-compatible',
         api: baseUrl,
         models: was.models ?? cloneStaticModels(),

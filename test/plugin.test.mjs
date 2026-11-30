@@ -624,3 +624,15 @@ test('the static model fallback carries a non-enumerable magpie.fellBack mark', 
   assert.equal(descriptor.enumerable, false)
   assert.ok(Object.keys(models).length > 0)
 })
+
+test('a third direct entry derives its name from the provider id', async () => {
+  const hooks = await server({}, { engine: 'direct', providerId: 'mistral-vibe-lab' })
+  const cfg = { provider: {} }
+  await hooks.config(cfg)
+  assert.equal(cfg.provider['mistral-vibe-lab'].name, 'Mistral Vibe (API · mistral-vibe-lab)')
+
+  const named = await server({}, { engine: 'direct', providerId: 'mistral-vibe-lab', providerName: 'Lab entry' })
+  const namedCfg = { provider: {} }
+  await named.config(namedCfg)
+  assert.equal(namedCfg.provider['mistral-vibe-lab'].name, 'Lab entry')
+})

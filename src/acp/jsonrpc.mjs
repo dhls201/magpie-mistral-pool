@@ -114,7 +114,22 @@ export class JsonRpcPeer {
       this.pending.delete(id)
       pending.reject(new AcpClosedError(`${pending.method}: ${error.message}`, error))
     }
-    this.handlers.onClose?.(error)
+    this.#dispatch(this.handlers.onClose, [error])
+  }
+
+  // Handlers run on top of the child's stream callbacks, so an exception raised by
+  // one would surface as an uncaught host error. Every handler call is isolated here.
+  #dispatch(handler, args) {
+    if (typeof handler !== 'function') return
+    try {
+      handler(...args)
+    } catch (error) {
+      try {
+        this.handlers.onHandlerError?.(error)
+      } catch {
+        // a failing reporter must not resurface on the stream callback
+      }
+    }
   }
 
   #write(message) {
@@ -177,6 +192,6 @@ export class JsonRpcPeer {
         })
       return
     }
-    this.handlers.onNotification?.(message.method, message.params)
+    this.#dispatch(this.handlers.onNotification, [message.method, message.params])
   }
 }

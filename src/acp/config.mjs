@@ -307,16 +307,30 @@ export async function pruneSessionsDir(sessionsDir, {
   return { removed }
 }
 
-export function resolveVibeAcp(explicit) {
+function probeVibeAcpOnPath() {
+  try {
+    const found = spawnSync('where.exe', ['vibe-acp'], { encoding: 'utf8', windowsHide: true, timeout: 5_000 })
+    return String(found.stdout || '').split(/\r?\n/).map((s) => s.trim()).find(Boolean) || ''
+  } catch {
+    return ''
+  }
+}
+
+// Only a successful lookup is memoised: `auth.cli.install()` finishes by probing
+// again, so caching a "not found" fallback would pin the bare command name and hide
+// the absolute path that just landed on disk.
+let resolvedAcpCache = ''
+
+export function resolveVibeAcp(explicit, { platform = process.platform, probe = probeVibeAcpOnPath, exists = existsSync } = {}) {
   const configured = String(explicit || process.env.VIBE_ACP_CMD || '').trim()
   if (configured) return configured
-  if (process.platform === 'win32') {
-    try {
-      const found = spawnSync('where.exe', ['vibe-acp'], { encoding: 'utf8', windowsHide: true, timeout: 5_000 })
-      const line = String(found.stdout || '').split(/\r?\n/).map((s) => s.trim()).find(Boolean)
-      if (line) return line
-    } catch {
-      // fall through to PATH
+  if (resolvedAcpCache !== '' && exists(resolvedAcpCache)) return resolvedAcpCache
+  resolvedAcpCache = ''
+  if (platform === 'win32') {
+    const found = String(probe() || '').trim()
+    if (found !== '') {
+      resolvedAcpCache = found
+      return found
     }
   }
   return 'vibe-acp'

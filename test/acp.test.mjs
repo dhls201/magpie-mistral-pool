@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { AcpBridge } from '../src/acp/runtime.mjs'
-import { buildChildEnv, prepareVibeHome, pruneSessionsDir, stableSessionsDir } from '../src/acp/config.mjs'
+import { buildChildEnv, prepareVibeHome, pruneSessionsDir, resolveVibeAcp, stableSessionsDir } from '../src/acp/config.mjs'
+import { JsonRpcPeer } from '../src/acp/jsonrpc.mjs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
 const fake = join(here, '..', 'fixtures', 'fake-vibe-acp.mjs')
@@ -1038,5 +1040,101 @@ test('acp logs a one-time note that temperature/max_tokens are ignored', async (
     assert.ok(logs.some((line) => /temperature\/max_tokens/.test(line)), logs.join('\n'))
   } finally {
     await acp.dispose()
+  }
+})
+
+test('jsonrpc isolates a failing notification handler from the stream callbacks', async () => {
+  const input = new PassThrough()
+  const output = new PassThrough()
+  const seen = []
+  const reported = []
+  const peer = new JsonRpcPeer(input, output, {
+    onNotification: (method) => {
+      seen.push(method)
+      throw new Error(`boom: ${method}`)
+    },
+    onHandlerError: (error) => {
+      reported.push(error.message)
+      throw new Error('the reporter fails too')
+    },
+  })
+  const frame = `${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: {} })}\n`
+  input.write(frame)
+  input.write(frame)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(seen, ['session/update', 'session/update'])
+  assert.deepEqual(reported, ['boom: session/update', 'boom: session/update'])
+  assert.equal(peer.isClosed, false)
+  input.end()
+})
+
+test('jsonrpc isolates a failing onClose handler', () => {
+  const reported = []
+  const peer = new JsonRpcPeer(new PassThrough(), new PassThrough(), {
+    onClose: () => {
+      throw new Error('close handler failed')
+    },
+    onHandlerError: (error) => reported.push(error.message),
+  })
+  assert.doesNotThrow(() => peer.close())
+  assert.deepEqual(reported, ['close handler failed'])
+  assert.equal(peer.isClosed, true)
+})
+
+test('resolveVibeAcp prefers an explicit path and never probes for it', () => {
+  const saved = process.env.VIBE_ACP_CMD
+  delete process.env.VIBE_ACP_CMD
+  try {
+    assert.equal(
+      resolveVibeAcp('C:\\tools\\vibe-acp.exe', {
+        platform: 'win32',
+        probe: () => assert.fail('an explicit path must not probe the PATH'),
+      }),
+      'C:\\tools\\vibe-acp.exe',
+    )
+  } finally {
+    if (saved !== undefined) process.env.VIBE_ACP_CMD = saved
+  }
+})
+
+test('resolveVibeAcp caches only a successful lookup', () => {
+  const saved = process.env.VIBE_ACP_CMD
+  delete process.env.VIBE_ACP_CMD
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-acp-resolve-'))
+  const binary = join(dir, 'vibe-acp.exe')
+  writeFileSync(binary, '')
+  let probes = 0
+  const probe = () => {
+    probes += 1
+    return probes === 1 ? binary : `${binary}.moved`
+  }
+  try {
+    assert.equal(resolveVibeAcp('', { platform: 'win32', probe }), binary)
+    assert.equal(resolveVibeAcp('', { platform: 'win32', probe }), binary, 'the resolved path is reused while it exists')
+    assert.equal(probes, 1)
+    rmSync(binary)
+    assert.equal(resolveVibeAcp('', { platform: 'win32', probe }), `${binary}.moved`, 'a vanished path is re-probed')
+    assert.equal(probes, 2)
+  } finally {
+    if (saved !== undefined) process.env.VIBE_ACP_CMD = saved
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('resolveVibeAcp never pins a not-found fallback', () => {
+  const saved = process.env.VIBE_ACP_CMD
+  delete process.env.VIBE_ACP_CMD
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-acp-late-'))
+  const binary = join(dir, 'vibe-acp.exe')
+  let found = ''
+  const probe = () => found
+  try {
+    assert.equal(resolveVibeAcp('', { platform: 'win32', probe }), 'vibe-acp')
+    writeFileSync(binary, '')
+    found = binary
+    assert.equal(resolveVibeAcp('', { platform: 'win32', probe }), binary, 'an install that lands later is picked up')
+  } finally {
+    if (saved !== undefined) process.env.VIBE_ACP_CMD = saved
+    rmSync(dir, { recursive: true, force: true })
   }
 })
