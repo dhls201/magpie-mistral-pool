@@ -5,3 +5,7 @@ plugin-list*.json
 *.log
 .tmp-shot*.png
 .tmp-probe.txt
+# local debugging scratch: throwaway harnesses and captured test output
+probe-*.mjs
+hang-*.txt
+*-out.txt

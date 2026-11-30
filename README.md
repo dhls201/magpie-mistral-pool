@@ -4,7 +4,7 @@
 
 **[English → README.en.md](README.en.md)**
 
-把 **Mistral 账号的 Vibe 额度**接进 [magpie](https://github.com/yetone/magpie)。同一个插件提供两种引擎：一种走官方 ACP，消耗套餐的 **$300 Vibe 池**；一种走诚实直连，按非 Mistral 产品计到 **$30 API 池**。
+把 **Mistral 账号的 Vibe 额度**接进 [magpie](https://github.com/yetone/magpie)。同一个插件提供三种引擎，默认 `auto`：先走官方 ACP 消耗套餐的 **$300 Vibe 池**，用尽或本机不可用时自动回落到诚实直连的 **$30 API 池**。
 
 > 非官方插件，与 Mistral AI 无隶属关系。不伪造客户端指纹、不模拟官方客户端 User-Agent——直连引擎就是一个规矩的 OpenAI 兼容 provider。
 
@@ -12,10 +12,11 @@
 
 | 引擎 | 请求由谁发出 | 扣哪本账 |
 | --- | --- | --- |
-| `direct`（默认） | 插件自己，走 OpenAI Chat Completions | 2026-12-01 起，非 Mistral 产品的调用计 **$30 Platform API 额度** |
+| `auto`（默认） | 先试官方 `vibe-acp` 子进程，不行再交插件直连 | 能用就吃 **$300 Monthly Vibe**，用满/不可用时回落 **$30 Platform API 额度** |
 | `acp` | 官方 `vibe-acp` 子进程（ACP + 本机 MCP 回桥） | 官方产品路径，计 **$300 Monthly Vibe 额度** |
+| `direct` | 插件自己，走 OpenAI Chat Completions | 2026-12-01 起，非 Mistral 产品的调用计 **$30 Platform API 额度** |
 
-两者暴露同一份 Vibe surface 模型表，并在用量卡里同时展示计划的两本账。
+三者暴露同一份 Vibe surface 模型表，并在用量卡里同时展示计划的两本账。`auto` 下每条响应带 `x-magpie-engine: acp`\|`direct`，一眼能看出这轮到底是谁付的钱。
 
 Provider id：`mistral-vibe`，与 Magpie 内置的 `mistral` API key provider 相互独立。
 
@@ -91,12 +92,12 @@ vibe-acp --version
 
 | 选项 | 默认 | 作用 |
 | --- | --- | --- |
-| `engine` | `direct` | `direct` / `acp` |
+| `engine` | `auto` | `auto` / `acp` / `direct`；`auto` = 优先官方 ACP，402/未装 CLI/API key 自动回落直连 |
 | `providerId` | `mistral-vibe` | provider id，双入口时用它区分 |
 | `providerName` | 按引擎推导 | 面板上显示的名字 |
 | `proxyUrl` | 空（自动探测） | 出站代理：URL / `system` / `none`，同时下发给 ACP 子进程 |
 | `noProxy` | 空（读 `NO_PROXY`） | 直连例外，逗号分隔，支持 `*`、`.domain`、CIDR；显式填写时覆盖宿主 `NO_PROXY`/`no_proxy`，并同步下发 ACP 子进程 |
-| `vibeAcpPath` | 走 `PATH`（Windows 用 `where.exe` 找） | 显式指定 `vibe-acp` |
+| `vibeAcpPath` | 走 `PATH`（`PATHEXT` 优先，Windows 再回落 `where.exe`） | 显式指定 `vibe-acp` |
 | `vibeAcpArgs` | `[]` | 仅供测试用包装器，需与 `vibeAcpPath` 一起用 |
 | `maxSessions` | 4 | 单个桥里并发的 ACP 会话上限 |
 | `maxBridges` | 4 | 按 key 区分的桥实例上限，LRU 回收空闲桥 |
@@ -119,6 +120,8 @@ vibe-acp --version
 | 选项 | 默认 | 作用 |
 | --- | --- | --- |
 | `debug` | `false` | 打印 `vibe-acp` stderr 与重放/取消原因（`acp` 模式下也可用面板的 `ACP debug` 开关） |
+| `disableAcpFallback` | `false` | `auto` 专用：永不回落直连，ACP 不可用时直接报错（面板同名开关实时生效） |
+| `acpFallbackCooldownMs` | 300000 | `auto` 下 ACP 报 402 后的基础冷却；后台计费核对会把冷却延长到 `min(reset_at, 6 h)` |
 | `defaultModel` | `mistral-medium-latest` | 请求没带 `model` 时的兜底模型（`acp` 引擎） |
 | `cancelSettleMs` | 5000 | 客户端取消后等待上游收尾的时长，超时就重建子进程 |
 | `sourceVibeHome` | 用户目录 | 复制配置的源 `VIBE_HOME`；主要给测试夹具用 |
@@ -128,7 +131,7 @@ vibe-acp --version
 | `billingTimeoutMs` | 8000 | 计费查询超时 |
 | `modelsTimeoutMs` | 15000 | 模型目录查询超时 |
 | `whoamiRetryMs` | 15000 | `whoami` 非 2xx 后的短缓存时长 |
-| `userAgent` | 插件默认值 | 出站 `User-Agent` |
+| `userAgent` | 官方 CLI 标识 | 控制面（登录 / `whoami` / 计费）的 `User-Agent`；聊天请求一律不带 UA |
 | `keepAliveInitialDelayMs` | 30000 | TCP keepalive 首包延迟 |
 | `maxRetriesBeforeFirstByte` | 0 | 首字节前的网络重置重试次数；默认关闭，避免重复扣费 |
 | `pollEveryMs` | 3000 | 浏览器登录的轮询间隔 |
@@ -149,6 +152,8 @@ vibe-acp --version
 - **2026-12-01 起**，非 Mistral 产品的直连 API 调用计 **$30 API 额度**，不再吃 **$300 Vibe 额度**。
 - `acp` 引擎跑官方 CLI，计 **$300 Monthly Vibe**；`$30` 池用尽时它照常可用。
 - `direct` 引擎不会伪装 Vibe 客户端去够 `$300` 池。
+- `auto` 引擎先吃 **$300 Monthly Vibe**，只在 ACP 不可用（402、没装 CLI、key 属于纯 API、请求的是 API-surface 模型）时才回落 **$30 API 额度**；402 后先冷却 5 min，再由后台计费核对把冷却延长到 `min(reset_at, 6 h)`，额度恢复（重置或开 PAYG）会自动解除。
+- 用量卡在 `auto` 下按「这轮实际会扣哪本账」置顶：ACP 可用时是 Vibe，不可用或禁用回落时才翻到 API；`disable_acp_fallback` 打开时始终按 Vibe 计。
 - `/billing/budget` 对缺少 `see_org_inference_usage` 权限的成员可能返回 403；此时降级为只显示套餐，用量卡不会坏。
 
 ## 模型
@@ -226,6 +231,13 @@ REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
 按需取得当前桥，空闲 TTL、LRU 或 401 回收后会自动新建桥，不会永久返回 500。
 `maxSessions` 在子进程 `initialize` 期间用 `opening` 预占并发槽，避免并发首开越过上限；
 `spawn` 前也会检查取消信号，已取消的请求不会先拉起子进程再强杀。
+
+从 v0.1.10 起，新增默认引擎 `auto`：一次请求先交官方 ACP（$300 Vibe），只有 402、“没装 CLI”、
+纯 API key 或 API-surface 模型才回落直连（$30）。回落复用同一份已缓冲请求体，不会二次消费流；
+超过 32 MiB 的请求体不缓冲、只走直连且不重放。ACP 401 不冷却，而是清 `whoami` 缓存并销毁旧桥；
+`auth.cli` 里装好 CLI 后会立刻清掉“不可用”冷却与 PATH 探测缓存。控制面（登录 / `whoami` / 计费）
+默认带官方 CLI 的 UA，聊天请求仍然不带任何 UA。合并了两处工程卫生问题：ACP 桥现在随插件 `close()`
+一并回收，“CLI 起不来”的空桥会被就地淘汰，测试套件不再泄漏子进程与回环端口。
 
 ## 排错
 

@@ -4,18 +4,19 @@
 
 **[中文 → README.md](README.md)**
 
-Put a **Mistral account's Vibe allowance** behind [magpie](https://github.com/yetone/magpie). One plugin, two engines: the official ACP path billed to the plan's **$300 Vibe pool**, or an honest direct connection billed to the **$30 API pool**.
+Put a **Mistral account's Vibe allowance** behind [magpie](https://github.com/yetone/magpie). One plugin, three engines, `auto` by default: the official ACP path spends the plan's **$300 Vibe pool** first and falls back to an honest direct connection billed to the **$30 API pool** when that pool is spent or the CLI is missing.
 
 > Unofficial plugin, not affiliated with Mistral AI. No client fingerprint spoofing and no faked official User-Agent — the direct engine is an ordinary OpenAI-compatible provider.
 
-## The two engines
+## The three engines
 
 | Engine | Who sends the request | Which pool it bills |
 | --- | --- | --- |
-| `direct` (default) | the plugin itself, over OpenAI Chat Completions | from 2026-12-01, calls from non-Mistral products count against the **$30 Platform API allowance** |
+| `auto` (default) | tries the official `vibe-acp` child first, then the plugin itself | the **$300 Monthly Vibe** allowance while it lasts, the **$30 Platform API allowance** once it does not |
 | `acp` | the official `vibe-acp` child (ACP plus a loopback MCP bridge) | the official product path, counted against the **$300 Monthly Vibe allowance** |
+| `direct` | the plugin itself, over OpenAI Chat Completions | from 2026-12-01, calls from non-Mistral products count against the **$30 Platform API allowance** |
 
-Both engines expose the same Vibe-surface model list and show both pools on the usage card.
+All three expose the same Vibe-surface model list and show both pools on the usage card. Under `auto` every response carries `x-magpie-engine: acp` or `direct`, so you can always tell which pool paid.
 
 Provider id: `mistral-vibe`, independent of Magpie's built-in `mistral` API-key provider.
 
@@ -93,12 +94,12 @@ How the bridge works:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `engine` | `direct` | `direct` / `acp` |
+| `engine` | `auto` | `auto` / `acp` / `direct`; `auto` prefers official ACP and falls back to direct on 402, a missing CLI or an API key |
 | `providerId` | `mistral-vibe` | provider id; use it to tell two entries apart |
 | `providerName` | derived from engine | name shown in the panel |
 | `proxyUrl` | empty (auto-detect) | outbound proxy: URL / `system` / `none`; also handed to the ACP child |
 | `noProxy` | empty (reads `NO_PROXY`) | direct-connect exceptions, comma separated, `*` / `.domain` / CIDR supported; an explicit list overrides the host `NO_PROXY`/`no_proxy` and is mirrored into the ACP child |
-| `vibeAcpPath` | `PATH` (via `where.exe` on Windows) | pin `vibe-acp` explicitly |
+| `vibeAcpPath` | `PATH` (`PATHEXT` first, `where.exe` as the Windows fallback) | pin `vibe-acp` explicitly |
 | `vibeAcpArgs` | `[]` | test-only wrapper args, used with `vibeAcpPath` |
 | `maxSessions` | 4 | concurrent ACP sessions per bridge |
 | `maxBridges` | 4 | per-key bridge instances; idle ones are reclaimed LRU |
@@ -121,6 +122,8 @@ The options below only matter in specific situations; put them in the same entry
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `debug` | `false` | log `vibe-acp` stderr plus replay/cancel reasons (also the panel's `ACP debug` toggle under `acp`) |
+| `disableAcpFallback` | `false` | `auto` only: never fall back to direct, fail instead when ACP cannot run (the panel toggle of the same name applies live) |
+| `acpFallbackCooldownMs` | 300000 | `auto` only: base cooldown after ACP answers 402; the background billing check may extend it to `min(reset_at, 6 h)` |
 | `defaultModel` | `mistral-medium-latest` | fallback model when the request carries none (`acp` engine) |
 | `cancelSettleMs` | 5000 | how long a cancelled turn may take to unwind before the child is recycled |
 | `sourceVibeHome` | user home | source `VIBE_HOME` to copy config from; mainly for fixtures |
@@ -130,7 +133,7 @@ The options below only matter in specific situations; put them in the same entry
 | `billingTimeoutMs` | 8000 | billing lookup timeout |
 | `modelsTimeoutMs` | 15000 | model catalog timeout |
 | `whoamiRetryMs` | 15000 | short cache TTL after a non-2xx `whoami` |
-| `userAgent` | plugin default | outbound `User-Agent` |
+| `userAgent` | the official CLI identity | `User-Agent` for the control plane (sign-in / `whoami` / billing); chat requests never carry one |
 | `keepAliveInitialDelayMs` | 30000 | TCP keepalive initial delay |
 | `maxRetriesBeforeFirstByte` | 0 | retries on a reset before the first byte; off by default so a request is never billed twice |
 | `pollEveryMs` | 3000 | browser sign-in poll interval |
@@ -151,6 +154,8 @@ The whoami read is rooted at the console origin: a trailing `/v1` (or `/api/v1`)
 - From **2026-12-01**, direct API calls made by non-Mistral products count against the **$30 API allowance**, not the **$300 Vibe allowance**.
 - The `acp` engine runs the official CLI, so it counts against the **$300 Monthly Vibe** allowance and keeps working when the `$30` pool is exhausted.
 - The `direct` engine never pretends to be a Vibe client to reach the `$300` pool.
+- The `auto` engine spends the **$300 Monthly Vibe** allowance first and only falls back to the **$30 API allowance** when ACP cannot take the request (402, no CLI, a plain API key, or an API-surface model). A 402 parks ACP for 5 min, then a background billing read extends that to `min(reset_at, 6 h)`; a reset or PAYG enabled lifts it automatically.
+- Under `auto` the usage card leads with the pool the next request would actually bill: Vibe while ACP is usable, the API pool once it is not. With `disable_acp_fallback` on, it always counts Vibe.
 - `/billing/budget` can answer 403 for members without `see_org_inference_usage`. That degrades to showing the plan only; the usage card never breaks.
 
 ## Models
@@ -243,6 +248,20 @@ after an idle TTL, LRU eviction or 401, so the loader cannot get stuck on 500.
 `maxSessions` now reserves a slot with `opening` while a child is still in
 `initialize`, so concurrent first opens cannot exceed the limit; the spawn path
 also checks the abort signal first instead of starting a child just to kill it.
+
+Since v0.1.10, the default engine is `auto`: the official ACP path ($300 Vibe)
+takes each request first, and only a 402, a missing CLI, a plain API key or an
+API-surface model falls back to direct ($30 credits). A fallback reuses the body
+that was already buffered, so a stream is never consumed twice; a body above
+32 MiB is not buffered and only the direct engine streams it, never replayed.
+An ACP 401 is not cooled down: it clears the `whoami` cache and disposes the
+stale bridge instead, while a completed `auth.cli` install drops the
+"unavailable" cooldown and the PATH probe cache immediately. The control plane
+(sign-in / `whoami` / billing) now identifies as the official CLI, while chat
+requests still carry no User-Agent at all. Two hygiene fixes ride along: ACP
+bridges are disposed by the plugin's `close()`, and a bridge that cannot reach
+its CLI is evicted on the spot, so the test suite no longer leaks child
+processes or loopback ports.
 
 ## Troubleshooting
 
