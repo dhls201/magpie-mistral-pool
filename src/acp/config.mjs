@@ -4,10 +4,19 @@
 
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import {
+  accessSync,
+  chmodSync,
+  constants as fsConstants,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { lstat, readdir, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { STATIC_VIBE_MODELS } from '../core.mjs'
 import { LOOPBACK_NO_PROXY, PROXY_VARS, parseNoProxy, resolveProxy } from '../proxy.mjs'
 
@@ -316,24 +325,105 @@ function probeVibeAcpOnPath() {
   }
 }
 
+/** A path that exists, is a regular file, and (off Windows) is executable. */
+export function isExecutableFile(filePath, platform = process.platform) {
+  if (!filePath) return false
+  try {
+    if (!existsSync(filePath) || !statSync(filePath).isFile()) return false
+    if (platform !== 'win32') accessSync(filePath, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Resolve a command name against PATH without spawning anything.
+ *
+ * Windows needs PATHEXT because npm/uv/pip shims are `.cmd`/`.bat` wrappers, and
+ * PATH itself is spelled `Path` in some shells. A value that already carries a
+ * separator is treated as a path and only checked for existence.
+ */
+export function findExecutableInPath(cmd, { env = process.env, platform = process.platform } = {}) {
+  const raw = String(cmd ?? '').trim()
+  if (!raw) return undefined
+  if (raw.includes('/') || raw.includes('\\')) {
+    return isExecutableFile(raw, platform) ? raw : undefined
+  }
+  const pathEnv = String(env.PATH ?? env.Path ?? env.path ?? '')
+  const sep = platform === 'win32' ? ';' : delimiter
+  const dirs = pathEnv.split(sep).map((dir) => dir.trim()).filter(Boolean)
+  const hasExt = platform === 'win32' && /\.[A-Za-z0-9]+$/.test(raw)
+  const exts = platform === 'win32' && !hasExt
+    ? String(env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').map((ext) => ext.trim()).filter(Boolean)
+    : ['']
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = join(dir, `${raw}${ext}`)
+      if (isExecutableFile(candidate, platform)) return candidate
+    }
+  }
+  return undefined
+}
+
 // Only a successful lookup is memoised: `auth.cli.install()` finishes by probing
 // again, so caching a "not found" fallback would pin the bare command name and hide
 // the absolute path that just landed on disk.
 let resolvedAcpCache = ''
 
-export function resolveVibeAcp(explicit, { platform = process.platform, probe = probeVibeAcpOnPath, exists = existsSync } = {}) {
-  const configured = String(explicit || process.env.VIBE_ACP_CMD || '').trim()
+export function resolveVibeAcp(explicit, {
+  platform = process.platform,
+  probe = probeVibeAcpOnPath,
+  exists = existsSync,
+  env = process.env,
+  home = homedir(),
+  pathLookup = findExecutableInPath,
+} = {}) {
+  const configured = String(explicit || env.VIBE_ACP_CMD || '').trim()
   if (configured) return configured
   if (resolvedAcpCache !== '' && exists(resolvedAcpCache)) return resolvedAcpCache
   resolvedAcpCache = ''
+  // PATH first: it is the only source that also works when `where.exe` is
+  // shadowed, and it costs one stat per directory instead of a child process.
+  const inPath = pathLookup('vibe-acp', { env, platform })
+  if (inPath) {
+    resolvedAcpCache = inPath
+    return inPath
+  }
   if (platform === 'win32') {
     const found = String(probe() || '').trim()
     if (found !== '') {
       resolvedAcpCache = found
       return found
     }
+    const localExe = join(home, '.local', 'bin', 'vibe-acp.exe')
+    if (isExecutableFile(localExe, platform)) {
+      resolvedAcpCache = localExe
+      return localExe
+    }
+    return 'vibe-acp'
+  }
+  for (const candidate of [
+    join(home, '.local', 'bin', 'vibe-acp'),
+    '/opt/homebrew/bin/vibe-acp',
+    '/usr/local/bin/vibe-acp',
+  ]) {
+    if (isExecutableFile(candidate, platform)) {
+      resolvedAcpCache = candidate
+      return candidate
+    }
   }
   return 'vibe-acp'
+}
+
+/** Whether `vibe-acp` can actually be launched right now (used by engine auto). */
+export function isVibeAcpAvailable(explicit, opts = {}) {
+  const options = { ...opts }
+  const resolved = resolveVibeAcp(explicit, options)
+  const lookup = options.pathLookup ?? findExecutableInPath
+  const platform = options.platform ?? process.platform
+  const env = options.env ?? process.env
+  return Boolean(lookup(resolved, { env, platform }))
 }
 
 export function killTree(child, { force = false } = {}) {

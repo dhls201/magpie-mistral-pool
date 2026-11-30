@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { AcpBridge } from '../src/acp/runtime.mjs'
 import { buildChildEnv, prepareVibeHome, pruneSessionsDir, resolveVibeAcp, stableSessionsDir } from '../src/acp/config.mjs'
+import { findExecutableInPath, isVibeAcpAvailable } from '../src/acp/config.mjs'
 import { JsonRpcPeer } from '../src/acp/jsonrpc.mjs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
@@ -1109,11 +1110,14 @@ test('resolveVibeAcp caches only a successful lookup', () => {
     return probes === 1 ? binary : `${binary}.moved`
   }
   try {
-    assert.equal(resolveVibeAcp('', { platform: 'win32', probe }), binary)
-    assert.equal(resolveVibeAcp('', { platform: 'win32', probe }), binary, 'the resolved path is reused while it exists')
+    // home is pinned too: a developer machine with vibe-acp in ~/.local/bin
+    // must not leak into the "not found" path.
+    const opts = { platform: 'win32', probe, pathLookup: () => undefined, home: dir }
+    assert.equal(resolveVibeAcp('', opts), binary)
+    assert.equal(resolveVibeAcp('', opts), binary, 'the resolved path is reused while it exists')
     assert.equal(probes, 1)
     rmSync(binary)
-    assert.equal(resolveVibeAcp('', { platform: 'win32', probe }), `${binary}.moved`, 'a vanished path is re-probed')
+    assert.equal(resolveVibeAcp('', opts), `${binary}.moved`, 'a vanished path is re-probed')
     assert.equal(probes, 2)
   } finally {
     if (saved !== undefined) process.env.VIBE_ACP_CMD = saved
@@ -1129,12 +1133,57 @@ test('resolveVibeAcp never pins a not-found fallback', () => {
   let found = ''
   const probe = () => found
   try {
-    assert.equal(resolveVibeAcp('', { platform: 'win32', probe }), 'vibe-acp')
+    const opts = { platform: 'win32', probe, pathLookup: () => undefined, home: dir }
+    assert.equal(resolveVibeAcp('', opts), 'vibe-acp')
     writeFileSync(binary, '')
     found = binary
-    assert.equal(resolveVibeAcp('', { platform: 'win32', probe }), binary, 'an install that lands later is picked up')
+    assert.equal(resolveVibeAcp('', opts), binary, 'an install that lands later is picked up')
   } finally {
     if (saved !== undefined) process.env.VIBE_ACP_CMD = saved
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('findExecutableInPath honours PATHEXT, the Path alias and bare posix names', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-acp-path-'))
+  try {
+    writeFileSync(join(dir, 'vibe-acp.CMD'), '')
+    // Windows: an extension-less name is tried against PATHEXT, in order.
+    const win = { PATH: dir, PATHEXT: '.EXE;.CMD' }
+    assert.equal(findExecutableInPath('vibe-acp', { env: win, platform: 'win32' }), join(dir, 'vibe-acp.CMD'))
+    // Some shells spell the variable Path; both spellings are accepted.
+    assert.equal(
+      findExecutableInPath('vibe-acp', { env: { Path: dir, PATHEXT: '.CMD' }, platform: 'win32' }),
+      join(dir, 'vibe-acp.CMD'),
+    )
+    // A name that already carries an extension is not suffixed again.
+    assert.equal(findExecutableInPath('vibe-acp.ps1', { env: win, platform: 'win32' }), undefined)
+    // A value with a separator is a path: existence decides, PATH is ignored.
+    assert.equal(findExecutableInPath(join(dir, 'vibe-acp.CMD'), { env: {}, platform: 'win32' }), join(dir, 'vibe-acp.CMD'))
+    assert.equal(findExecutableInPath(join(dir, 'nope.exe'), { env: {}, platform: 'win32' }), undefined)
+    // POSIX never appends PATHEXT.
+    writeFileSync(join(dir, 'vibe-acp'), '')
+    assert.equal(findExecutableInPath('vibe-acp', { env: { PATH: dir }, platform: 'linux' }), join(dir, 'vibe-acp'))
+    assert.equal(findExecutableInPath('vibe-acp-absent', { env: { PATH: dir }, platform: 'linux' }), undefined)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('isVibeAcpAvailable answers for the path the bridge would launch', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-acp-available-'))
+  const binary = join(dir, 'vibe-acp.exe')
+  try {
+    writeFileSync(binary, '')
+    // An explicit path is taken as-is and only checked on disk.
+    assert.equal(isVibeAcpAvailable(binary, { platform: 'win32' }), true)
+    assert.equal(isVibeAcpAvailable(join(dir, 'missing.exe'), { platform: 'win32' }), false)
+    // A bare command has to resolve through PATH before it counts.
+    assert.equal(
+      isVibeAcpAvailable('vibe-acp', { platform: 'win32', env: { PATH: dir, PATHEXT: '.EXE' } }),
+      true,
+    )
+  } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
