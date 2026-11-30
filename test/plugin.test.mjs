@@ -67,7 +67,7 @@ function mockServer(state = {}) {
       return json({ plan_name: 'Vibe Pro', vibe_payg_enabled: true })
     }
     if (url.pathname === '/v1/billing/budget') {
-      return json({
+      return json(state.budget ?? {
         vibe_budget: { usage_percentage: 42.5, initial_budget: 300, reset_at: RESET, payg_enabled: true },
         api_budget: { usage_percentage: 1.27, initial_budget: 30, reset_at: RESET },
       })
@@ -859,6 +859,24 @@ test('engine auto leads the usage card with the pool it can actually spend', asy
   assert.equal(pinnedUsage.windows.find((window) => window.name === 'Platform API credits').aside, true)
 })
 
+test('a spent Vibe pool keeps leading the card when the fallback is switched off', async () => {
+  const state = mockServer({
+    planType: 'CHAT',
+    budget: {
+      vibe_budget: { usage_percentage: 100, initial_budget: 300, reset_at: RESET },
+      api_budget: { usage_percentage: 1.27, initial_budget: 30, reset_at: RESET },
+    },
+  })
+  const pinned = await server(
+    { magpie: { option: (_pid, key) => (key === 'disable_acp_fallback' ? true : undefined) } },
+    autoOptions(state),
+  )
+  const usage = await pinned.auth.usage(async () => ({ type: 'api', key: KEY }))
+  // Nothing may be billed to the API pool, so the card must not flip to it.
+  assert.equal(usage.windows.find((window) => window.name === 'Monthly Vibe').aside, undefined)
+  assert.equal(usage.windows.find((window) => window.name === 'Platform API credits').aside, true)
+})
+
 test('the control plane speaks as the CLI while chat requests stay anonymous', async () => {
   const state = mockServer()
   const hooks = await server({}, optionsFor(state, { engine: 'direct' }))
@@ -1093,6 +1111,67 @@ test('createAutoFetch tees an oversized stream so the fallback still sees it who
   assert.equal(bridgeCalls, 0)
 })
 
+test('createAutoFetch keeps an oversized body on ACP when the fallback is off', async () => {
+  let bridgeCalls = 0
+  let directCalls = 0
+  let received = ''
+  const fetchAuto = autoFetchFor({
+    canFallback: () => false,
+    getBridge: () => ({
+      fetch: async (_url, init) => {
+        bridgeCalls += 1
+        received = await new Response(init.body).text()
+        return new Response('acp', { status: 200 })
+      },
+    }),
+    directFetch: async () => {
+      directCalls += 1
+      return new Response('direct', { status: 200 })
+    },
+  })
+  const request = new Request(CHAT_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'content-length': String(33 * 1024 * 1024) },
+    body: 'tiny but declared huge',
+  })
+  const response = await fetchAuto(request)
+  assert.equal(response.headers.get('x-magpie-engine'), 'acp')
+  assert.equal(bridgeCalls, 1)
+  assert.equal(directCalls, 0)
+  assert.equal(received, 'tiny but declared huge')
+})
+
+test('createAutoFetch never spends the API pool when the fallback is off', async () => {
+  let directCalls = 0
+  const directFetch = async () => {
+    directCalls += 1
+    return new Response('direct', { status: 200 })
+  }
+
+  const spent = autoFetchFor({
+    canFallback: () => false,
+    getBridge: () => ({ fetch: async () => new Response('nope', { status: 402 }) }),
+    directFetch,
+  })
+  const spentResponse = await spent(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(spentResponse.status, 402)
+  assert.equal((await spentResponse.json()).error.code, 'QUOTA')
+
+  const missing = autoFetchFor({
+    canFallback: () => false,
+    getBridge: () => ({
+      fetch: async () => {
+        throw Object.assign(new Error('vibe-acp not found'), { code: 'CLI_NOT_FOUND', status: 500 })
+      },
+    }),
+    directFetch,
+  })
+  const missingResponse = await missing(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(missingResponse.status, 500)
+  assert.equal((await missingResponse.json()).error.code, 'CLI_NOT_FOUND')
+  assert.equal(directCalls, 0)
+})
+
 test('classifyAcpError tells a dead key from a spent pool and a missing CLI', () => {
   const { classifyAcpError } = _internal
   const withCode = (code, status, message) => Object.assign(new Error(message ?? code), { code, status })
@@ -1103,6 +1182,11 @@ test('classifyAcpError tells a dead key from a spent pool and a missing CLI', ()
   // 401 / invalid key: never cooled down, the key has to be re-verified.
   assert.equal(classifyAcpError(withCode('AUTH_INVALID', 401, 'invalid api key')), 'auth')
   assert.equal(classifyAcpError(withCode('AUTH', undefined, 'Unauthorized')), 'auth')
+  // -32000 always carries status 402, so the wording has to decide: a dead key
+  // must not cool the pool down and burn a request on the other one.
+  assert.equal(classifyAcpError(withCode('AUTH_OR_QUOTA', 402, '401 Unauthorized')), 'auth')
+  assert.equal(classifyAcpError(withCode('AUTH_OR_QUOTA', 402, 'Invalid API key provided')), 'auth')
+  assert.equal(classifyAcpError(withCode('AUTH_OR_QUOTA', 402, '402 payment required')), 'quota')
   // A CLI that is not there is an environment problem, not a quota one.
   assert.equal(classifyAcpError(withCode('CLI_NOT_FOUND', 500, 'vibe-acp not found')), 'unavailable')
   assert.equal(classifyAcpError(withCode('ENOENT')), 'unavailable')

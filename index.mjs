@@ -4,14 +4,18 @@
 // What it does:
 // - Browser sign-in is the CLI's own PKCE flow (console.mistral.ai
 //   /api/vibe/sign-in), or a Vibe key pasted from the console.
-// - The default engine sends plain OpenAI Chat Completions on
-//   api.mistral.ai/v1 with the account key as a bearer token. Headers a
+// - `options.engine: "auto"` (the default) prefers the official vibe-acp child
+//   on the $300 Monthly Vibe pool and falls back to plain OpenAI Chat
+//   Completions on api.mistral.ai/v1, billed to the $30 Platform API credits,
+//   only when ACP cannot serve the request.
+// - The direct engine sends the account key as a bearer token. Headers a
 //   harness adds to identify itself are dropped; no User-Agent is written
 //   unless `options.userAgent` asks for one. An earlier turn's thinking is
 //   moved into Mistral's typed part.
 // - `options.engine: "acp"` runs the official vibe-acp child and bridges
 //   Magpie's tools over MCP, billing the $300 Vibe pool. Magpie still talks
 //   Chat Completions to this plugin; no client fingerprint is invented.
+//   `options.engine: "direct"` pins the $30 Platform API pool.
 // - Models come from the Vibe surface catalog; a Vibe key never sees
 //   codestral / ministral / pixtral.
 // - Usage is the public /billing/subscription + /billing/budget read, with
@@ -387,12 +391,19 @@ function classifyAcpError(error) {
   const status = Number(error?.status)
   const code = String(error?.code ?? '')
   const message = String(error?.message ?? '')
+  // AUTH_OR_QUOTA (JSON-RPC -32000) always carries status 402, so the blanket
+  // 402 test below would swallow a dead key and cool ACP down for nothing. Read
+  // the message first: 401 / invalid-key wording is an auth failure, not a
+  // spent allowance.
+  if (code === 'AUTH_OR_QUOTA') {
+    if (AUTH_HINTS.test(message) && !QUOTA_HINTS.test(message)) return 'auth'
+    return 'quota'
+  }
   if (status === 402 || code === 'QUOTA') return 'quota'
   if (status === 401 || code === 'AUTH_INVALID') return 'auth'
   if (ACP_UNAVAILABLE_CODES.has(code)) return 'unavailable'
   if (QUOTA_HINTS.test(message)) return 'quota'
   if (AUTH_HINTS.test(message)) return 'auth'
-  if (code === 'AUTH_OR_QUOTA') return 'quota'
   return 'other'
 }
 
@@ -451,11 +462,15 @@ function createAcpFetch({ bridge, getBridge, fallback }) {
  * fall back to the direct Platform API path ($30 credits) whenever ACP cannot
  * take the request. The same buffered body is reused, so a fallback never
  * replays a consumed stream.
+ *
+ * `canFallback: () => false` is the escape hatch: a chat request then runs on
+ * vibe-acp or fails, and never reaches the $30 pool.
  */
 function createAutoFetch({
   getBridge,
   directFetch,
   shouldUseDirect,
+  canFallback,
   onQuotaExhausted,
   onUnavailable,
   onAuthInvalid,
@@ -474,6 +489,9 @@ function createAutoFetch({
       if (reason) log?.('debug', `engine auto: ${reason}; using Platform API credits`)
       return Promise.resolve(directFetch(url, sendInit)).then((response) => tagEngine(response, 'direct'))
     }
+    // A caller that switched the fallback off never lets a chat request reach
+    // the Platform API, not even for a body too large to buffer or a 402.
+    const fallbackBlocked = () => canFallback?.() === false
 
     let body = init.body
     let replayable = true
@@ -537,8 +555,9 @@ function createAutoFetch({
 
     if (!replayable) {
       // Too big to buffer: only the direct engine can stream it through, and it
-      // must not be re-sent anywhere else afterwards.
-      return tagDirect('request body above the buffering limit')
+      // must not be re-sent anywhere else afterwards. With the fallback switched
+      // off the stream still belongs to ACP, which reads it once itself.
+      if (!fallbackBlocked()) return tagDirect('request body above the buffering limit')
     }
 
     const model = modelFromBody(body)
@@ -549,6 +568,9 @@ function createAutoFetch({
       log?.('warn', `engine auto: vibe-acp cannot serve this request (${detail}); using Platform API credits`)
       return tagDirect()
     }
+    // Fallback switched off: hand the typed ACP error back instead of spending
+    // the other pool.
+    const afterAcp = (detail) => (fallbackBlocked() ? null : directAfterAcp(detail))
 
     let response
     try {
@@ -564,11 +586,11 @@ function createAutoFetch({
       const kind = classifyAcpError(error)
       if (kind === 'unavailable') {
         onUnavailable?.(error)
-        return directAfterAcp(String(error?.code ?? error?.message ?? error))
+        return afterAcp(String(error?.code ?? error?.message ?? error)) ?? jsonErrorResponse(error)
       }
       if (kind === 'quota') {
         onQuotaExhausted?.(error)
-        return directAfterAcp(String(error?.message ?? error))
+        return afterAcp(String(error?.message ?? error)) ?? jsonErrorResponse(error)
       }
       if (kind === 'auth') {
         onAuthInvalid?.(error)
@@ -578,8 +600,9 @@ function createAutoFetch({
 
     if (response?.status === 402) {
       await response.body?.cancel?.().catch?.(() => {})
-      onQuotaExhausted?.({ status: 402, code: 'QUOTA', message: 'ACP answered 402' })
-      return directAfterAcp('402 from the Vibe pool')
+      const quotaError = { status: 402, code: 'QUOTA', message: 'ACP answered 402' }
+      onQuotaExhausted?.(quotaError)
+      return afterAcp('402 from the Vibe pool') ?? jsonErrorResponse(quotaError)
     }
     onSuccess?.()
     return tagEngine(response, 'acp')
@@ -1137,12 +1160,11 @@ export async function server(input = {}, options = {}) {
           const apiHasQuota = hasRemainingQuota(billing?.budget?.api_budget)
           setBounded(poolStates, key, { vibeExhausted, apiHasQuota, updatedAt: Date.now() })
           if (vibe && !vibeExhausted) acpQuotaBlockedUntil.delete(key)
-          const counting = engine === 'auto'
-            // With the fallback switched off the card has to keep leading with
-            // the Vibe pool, even while vibe-acp is temporarily unavailable.
-            ? selectAutoCountingPool(billing, info, {
-                acpAvailable: disableAcpFallback() ? true : isAcpUsableNow(),
-              })
+          // With the fallback switched off the card has to keep leading with the
+          // Vibe pool, even while vibe-acp is temporarily unavailable or the
+          // allowance is spent: nothing may be routed to the $30 pool.
+          const counting = engine === 'auto' && !disableAcpFallback()
+            ? selectAutoCountingPool(billing, info, { acpAvailable: isAcpUsableNow() })
             : poolForKeyType(info.keyType)
           const usage = usageFromBilling(billing, info, { counting })
           if (usage.signIn === 'expired') {
@@ -1198,6 +1220,7 @@ export async function server(input = {}, options = {}) {
               getBridge: () => acpFor(key),
               directFetch,
               shouldUseDirect: skipFor,
+              canFallback: () => !disableAcpFallback(),
               onQuotaExhausted: () => {
                 if (acpFallbackCooldownMs > 0) {
                   setBounded(acpQuotaBlockedUntil, key, Date.now() + acpFallbackCooldownMs)

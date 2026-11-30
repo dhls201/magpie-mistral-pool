@@ -101,7 +101,7 @@ How the bridge works:
 | `noProxy` | empty (reads `NO_PROXY`) | direct-connect exceptions, comma separated, `*` / `.domain` / CIDR supported; an explicit list overrides the host `NO_PROXY`/`no_proxy` and is mirrored into the ACP child |
 | `vibeAcpPath` | `PATH` (`PATHEXT` first, `where.exe` as the Windows fallback) | pin `vibe-acp` explicitly |
 | `vibeAcpArgs` | `[]` | test-only wrapper args, used with `vibeAcpPath` |
-| `maxSessions` | 4 | concurrent ACP sessions per bridge |
+| `maxSessions` | 8 | concurrent ACP sessions per bridge (four windows plus a compaction slot already need five) |
 | `maxBridges` | 4 | per-key bridge instances; idle ones are reclaimed LRU |
 | `bridgeTtlMs` | 1800000 | recycle a fully idle bridge (no active request/session) after this long; `0` or `false` disables |
 | `relayAfterMs` | 45000 | when a tool call turns into a relay notice |
@@ -122,7 +122,7 @@ The options below only matter in specific situations; put them in the same entry
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `debug` | `false` | log `vibe-acp` stderr plus replay/cancel reasons (also the panel's `ACP debug` toggle under `acp`) |
-| `disableAcpFallback` | `false` | `auto` only: never fall back to direct, fail instead when ACP cannot run (the panel toggle of the same name applies live) |
+| `disableAcpFallback` | `false` | `auto` only: never fall back to direct. When ACP cannot run (missing CLI, 402, quota cooldown) or a request body above 32 MiB cannot be replayed, the request fails instead of spending the `$30` API pool (the panel toggle of the same name applies live) |
 | `acpFallbackCooldownMs` | 300000 | `auto` only: base cooldown after ACP answers 402; the background billing check may extend it to `min(reset_at, 6 h)` |
 | `defaultModel` | `mistral-medium-latest` | fallback model when the request carries none (`acp` engine) |
 | `cancelSettleMs` | 5000 | how long a cancelled turn may take to unwind before the child is recycled |
@@ -269,7 +269,7 @@ processes or loopback ports.
 | --- | --- |
 | 402 in `direct` | the `$30` API pool is exhausted; switch to `engine: "acp"` (with `vibe-acp` installed) to bill the `$300` Vibe pool |
 | 402 in `acp` | the `$300` Vibe pool is exhausted, or the child's account has no Vibe entitlement; the plugin returns the upstream error and does not retry or cool down on its own |
-| `MAX_SESSIONS` | 4 concurrent ACP children is the default; lower `maxSessions`, or let idle sessions expire through `sessionTtlMs` |
+| `MAX_SESSIONS` | 8 concurrent ACP children is the default; raise `maxSessions` for more client windows, or let idle sessions expire through `sessionTtlMs` |
 | 403 on `/billing/budget` | expected without the org-usage permission; the card shows the plan only |
 | 429 | Magpie's own retry semantics apply; the plugin invents no cooldown |
 | 499 / session interruptions | the client canceled the call or hit its own timeout (most cancels arrive in <200ms per the gateway log; the upstream never sees a reason); since v0.1.3 the ACP child stays warm and retries resume on the same session |

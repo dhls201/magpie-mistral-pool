@@ -99,7 +99,7 @@ vibe-acp --version
 | `noProxy` | 空（读 `NO_PROXY`） | 直连例外，逗号分隔，支持 `*`、`.domain`、CIDR；显式填写时覆盖宿主 `NO_PROXY`/`no_proxy`，并同步下发 ACP 子进程 |
 | `vibeAcpPath` | 走 `PATH`（`PATHEXT` 优先，Windows 再回落 `where.exe`） | 显式指定 `vibe-acp` |
 | `vibeAcpArgs` | `[]` | 仅供测试用包装器，需与 `vibeAcpPath` 一起用 |
-| `maxSessions` | 4 | 单个桥里并发的 ACP 会话上限 |
+| `maxSessions` | 8 | 单个桥里并发的 ACP 会话上限（4 个窗口并发 + 压缩会占第 5 槽，故默认给到 8） |
 | `maxBridges` | 4 | 按 key 区分的桥实例上限，LRU 回收空闲桥 |
 | `bridgeTtlMs` | 1800000 | 空闲桥整体回收阈值：无活跃请求/会话且闲置超过该时长即销毁（0 或 false 关闭） |
 | `relayAfterMs` | 45000 | 多久后转为 relay 提示 |
@@ -120,7 +120,7 @@ vibe-acp --version
 | 选项 | 默认 | 作用 |
 | --- | --- | --- |
 | `debug` | `false` | 打印 `vibe-acp` stderr 与重放/取消原因（`acp` 模式下也可用面板的 `ACP debug` 开关） |
-| `disableAcpFallback` | `false` | `auto` 专用：永不回落直连，ACP 不可用时直接报错（面板同名开关实时生效） |
+| `disableAcpFallback` | `false` | `auto` 专用：永不回落直连，ACP 不可用（未装 CLI / 402 / 额度冷却）或请求体超过 32 MiB 不可回放时直接报错，绝不消耗 `$30` API 额度（面板同名开关实时生效） |
 | `acpFallbackCooldownMs` | 300000 | `auto` 下 ACP 报 402 后的基础冷却；后台计费核对会把冷却延长到 `min(reset_at, 6 h)` |
 | `defaultModel` | `mistral-medium-latest` | 请求没带 `model` 时的兜底模型（`acp` 引擎） |
 | `cancelSettleMs` | 5000 | 客户端取消后等待上游收尾的时长，超时就重建子进程 |
@@ -245,7 +245,7 @@ REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
 | --- | --- |
 | `direct` 模式 402 | `$30` API 池用尽；改 `engine: "acp"`（并装好 `vibe-acp`）去吃 `$300` Vibe 池 |
 | `acp` 模式 402 | `$300` Vibe 池用尽，或子进程用的账号没有 Vibe 权益；插件原样返回上游错误，不自作重试或冷却 |
-| `MAX_SESSIONS` | 默认 4 个并发 ACP 子进程；调小 `maxSessions`，或靠 `sessionTtlMs` 让空闲会话过期 |
+| `MAX_SESSIONS` | 默认 8 个并发 ACP 子进程；客户端窗口更多时可调大 `maxSessions`，或靠 `sessionTtlMs` 让空闲会话过期 |
 | `/billing/budget` 403 | 缺少组织用量权限时的预期行为，卡片只显示套餐 |
 | 429 | 走 Magpie 自己的重试语义，插件不发明冷却 |
 | 499 / 会话中断 | 客户端主动取消或其自身超时（网关日志里多数 <200ms 撤回，上游看不到原因）；v0.1.3 起不再杀 ACP 子进程，重试在温热会话上续跑 |
