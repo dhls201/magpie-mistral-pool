@@ -198,7 +198,9 @@ test('provider.models falls back to the provider list without a sign-in', async 
 
 test('auth.usage shows both pools with the other one aside', async () => {
   const state = mockServer()
-  const hooks = await server({}, optionsFor(state))
+  // Pinned: on a machine without vibe-acp an auto entry legitimately leads
+  // with the API pool instead, which the auto usage test covers separately.
+  const hooks = await server({}, optionsFor(state, { vibeAcpAvailable: true }))
   const usage = await hooks.auth.usage(async () => ({ type: 'api', key: KEY }))
   assert.equal(usage.plan, 'Vibe Pro')
   assert.equal(usage.windows.length, 2)

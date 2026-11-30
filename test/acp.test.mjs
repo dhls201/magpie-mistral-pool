@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -1161,10 +1161,18 @@ test('findExecutableInPath honours PATHEXT, the Path alias and bare posix names'
     // A value with a separator is a path: existence decides, PATH is ignored.
     assert.equal(findExecutableInPath(join(dir, 'vibe-acp.CMD'), { env: {}, platform: 'win32' }), join(dir, 'vibe-acp.CMD'))
     assert.equal(findExecutableInPath(join(dir, 'nope.exe'), { env: {}, platform: 'win32' }), undefined)
-    // POSIX never appends PATHEXT.
+    // POSIX never appends PATHEXT, and it does check the execute bit.
     writeFileSync(join(dir, 'vibe-acp'), '')
+    chmodSync(join(dir, 'vibe-acp'), 0o755)
     assert.equal(findExecutableInPath('vibe-acp', { env: { PATH: dir }, platform: 'linux' }), join(dir, 'vibe-acp'))
     assert.equal(findExecutableInPath('vibe-acp-absent', { env: { PATH: dir }, platform: 'linux' }), undefined)
+    // A file that is there but not executable is not a command. Windows has no
+    // execute bit (accessSync ignores X_OK there), so this only holds on POSIX.
+    if (process.platform !== 'win32') {
+      writeFileSync(join(dir, 'vibe-acp-plain'), '')
+      chmodSync(join(dir, 'vibe-acp-plain'), 0o644)
+      assert.equal(findExecutableInPath('vibe-acp-plain', { env: { PATH: dir }, platform: 'linux' }), undefined)
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -1180,7 +1188,9 @@ test('isVibeAcpAvailable answers for the path the bridge would launch', () => {
     assert.equal(isVibeAcpAvailable(join(dir, 'missing.exe'), { platform: 'win32' }), false)
     // A bare command has to resolve through PATH before it counts.
     assert.equal(
-      isVibeAcpAvailable('vibe-acp', { platform: 'win32', env: { PATH: dir, PATHEXT: '.EXE' } }),
+      // The extension case has to match the file on a case-sensitive file
+      // system, so PATHEXT is spelled the way the fixture wrote it.
+      isVibeAcpAvailable('vibe-acp', { platform: 'win32', env: { PATH: dir, PATHEXT: '.exe' } }),
       true,
     )
   } finally {
