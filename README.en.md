@@ -109,6 +109,7 @@ How the bridge works:
 | `sessionsDir` | derived from the key hash | ACP session storage base directory; the actual root is derived per key as `<base>/<keyId>/sessions` (default `~/.magpie-mistral-pool/<keyId>/sessions`); it determines the plugin paths inside the system prompt, so keep it stable |
 | `sessionRetentionDays` | 30 | prune stored sessions whose mtime is older than N days (`0` disables) |
 | `maxSavedSessions` | 200 | keep only the newest N stored session entries (`0` disables) |
+| `maxReplayBytes` | 4194304 | transcript budget for a cold replay; exceeding it returns 413 so the client can compact instead of a silent truncation |
 | `firstOutputMs` | 720000 | first-byte budget |
 | `idleMs` | 300000 | idle budget between stream chunks |
 | `includeApiSurface` | `false` | also expose `codestral` / `ministral` / `pixtral`; also togglable live via the Magpie panel's `Show API-surface models` option |
@@ -154,7 +155,7 @@ The whoami read is rooted at the console origin: a trailing `/v1` (or `/api/v1`)
 - From **2026-12-01**, direct API calls made by non-Mistral products count against the **$30 API allowance**, not the **$300 Vibe allowance**.
 - The `acp` engine runs the official CLI, so it counts against the **$300 Monthly Vibe** allowance and keeps working when the `$30` pool is exhausted.
 - The `direct` engine never pretends to be a Vibe client to reach the `$300` pool.
-- The `auto` engine spends the **$300 Monthly Vibe** allowance first and only falls back to the **$30 API allowance** when ACP cannot take the request (402, no CLI, a plain API key, or an API-surface model). A 402 parks ACP for 5 min, then a background billing read extends that to `min(reset_at, 6 h)`; a reset or PAYG enabled lifts it automatically.
+- The `auto` engine spends the **$300 Monthly Vibe** allowance first and only falls back to the **$30 API allowance** when ACP cannot take the request (402, no CLI, a plain API key, or an API-surface model). A 402 parks ACP for 5 min, then a background billing read extends that to `min(reset_at, 6 h)`; a reset or PAYG enabled lifts it automatically. An error that already carries its own status (413 `REPLAY_OVERFLOW`, 429, 400) is returned as-is: it is neither a quota problem nor a fallback trigger.
 - Under `auto` the usage card leads with the pool the next request would actually bill: Vibe while ACP is usable, the API pool once it is not. With `disable_acp_fallback` on, it always counts Vibe.
 - `/billing/budget` can answer 403 for members without `see_org_inference_usage`. That degrades to showing the plan only; the usage card never breaks.
 
@@ -212,13 +213,14 @@ Since v0.1.4, a context compaction rewrite at high context (90%+) no longer
 cold-starts either: the bridge detects a rewrite whose fingerprint is unchanged
 and only the history digests differ, then replays the rewritten full history
 with an explanatory note into the same warm child — the process and the prefix
-cache both stay hot. Replays above 1 MiB fail loudly with 413 REPLAY_OVERFLOW
-instead of silently truncating the transcript.
+cache both stay hot. Replays above the replay budget (4 MiB by default since
+v0.1.12) fail loudly with 413 REPLAY_OVERFLOW instead of silently truncating
+the transcript.
 
 Since v0.1.5, two remaining edges are closed: when the warm child itself runs
 out of context (upstream CONTEXT_WINDOW / -31004), the bridge rebuilds a clean
 child instead of retrying on a full session; and a single message that does not
-fit the 1 MiB prompt budget on the incremental path is refused with 413
+fit the same replay budget on the incremental path is refused with 413
 REPLAY_OVERFLOW too — the same policy as the replay path, no more silent
 truncation.
 
@@ -263,6 +265,15 @@ bridges are disposed by the plugin's `close()`, and a bridge that cannot reach
 its CLI is evicted on the spot, so the test suite no longer leaks child
 processes or loopback ports.
 
+Since v0.1.11 / v0.1.12, `auto` no longer lets error wording decide a fallback:
+`REPLAY_OVERFLOW`, `CONTEXT_WINDOW`, `REFUSAL`, `RATE_LIMIT`, `TIMEOUT` and the
+like already carry their own status, so they reach the client as-is (no cooldown,
+no fallback) — an exhausted *replay budget* can no longer read as an exhausted
+*pool* and bill the `$30` credits. The cold-replay budget went from 1 MiB to
+4 MiB (`maxReplayBytes` overrides it), `disable_acp_fallback` now also covers a
+402, a missing CLI and a body above 32 MiB, and `maxSessions` defaults to 8 so
+four windows plus a compaction no longer hit `503 MAX_SESSIONS`.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -273,7 +284,7 @@ processes or loopback ports.
 | 403 on `/billing/budget` | expected without the org-usage permission; the card shows the plan only |
 | 429 | Magpie's own retry semantics apply; the plugin invents no cooldown |
 | 499 / session interruptions | the client canceled the call or hit its own timeout (most cancels arrive in <200ms per the gateway log; the upstream never sees a reason); since v0.1.3 the ACP child stays warm and retries resume on the same session |
-| 413 REPLAY_OVERFLOW | the compacted history exceeds the 1 MiB replay budget, or a single message on the incremental path does not fit the 1 MiB prompt budget; compact/trim further on the client side and retry — the child and cache stay warm |
+| 413 REPLAY_OVERFLOW | the compacted history exceeds `maxReplayBytes` (4 MiB by default), or a single message on the incremental path does not fit the same budget; compact/trim further on the client side and retry — the child and cache stay warm, and `auto` never bills the `$30` pool for it |
 | Timeouts | raise `firstOutputMs` / `idleMs` and check the proxy is reachable; a timeout before any byte is `TRANSPORT_TIMEOUT_FIRST_OUTPUT`, a stalled stream `TRANSPORT_TIMEOUT_IDLE` |
 | Proxy ignored | check the `proxy: <source> <url>` log line — only `option` / `environment` / `windows` (plus `system` for a forced probe) count as a hit; a PAC-only system proxy is not parsed and goes direct, so set `proxyUrl` when unsure. On Node, `undici` is still required |
 | Stale quota card | GUI cache; reopen the settings page or restart the Magpie plugin host |

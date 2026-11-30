@@ -9,6 +9,7 @@ import { AcpBridge } from '../src/acp/runtime.mjs'
 import { buildChildEnv, prepareVibeHome, pruneSessionsDir, resolveVibeAcp, stableSessionsDir } from '../src/acp/config.mjs'
 import { findExecutableInPath, isVibeAcpAvailable } from '../src/acp/config.mjs'
 import { JsonRpcPeer } from '../src/acp/jsonrpc.mjs'
+import { DEFAULT_MAX_REPLAY_BYTES, buildReplayText } from '../src/acp/openai.mjs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
 const fake = join(here, '..', 'fixtures', 'fake-vibe-acp.mjs')
@@ -109,7 +110,7 @@ test('ACP replays compacted history into the warm child without a restart', asyn
 })
 
 test('ACP refuses an oversized replay with 413 and keeps the child warm', async () => {
-  const acp = bridge()
+  const acp = bridge({ maxReplayBytes: 1024 * 1024 })
   try {
     const warm = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
       session: 'overflow-1',
@@ -185,7 +186,7 @@ test('CONTEXT_WINDOW tears down the warm child so a retry cold-rebuilds', async 
 })
 
 test('the incremental path refuses oversized single messages with 413', async () => {
-  const acp = bridge()
+  const acp = bridge({ maxReplayBytes: 1024 * 1024 })
   try {
     const warm = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
       session: 'overflow-2',
@@ -1196,4 +1197,16 @@ test('isVibeAcpAvailable answers for the path the bridge would launch', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('the replay budget defaults to 4 MiB and honours options.maxReplayBytes', () => {
+  assert.equal(DEFAULT_MAX_REPLAY_BYTES, 4 * 1024 * 1024)
+  const big = { role: 'user', content: 'x'.repeat(2 * 1024 * 1024) }
+  const base = { system: '', tools: [], serverName: 'magpie_test', history: [] }
+  // The old 1 MiB cap bounced a 2 MiB transcript between a 413 and a fallback.
+  assert.ok(buildReplayText({ ...base, input: [big] }).length > 2 * 1024 * 1024)
+  assert.throws(
+    () => buildReplayText({ ...base, input: [big], maxBytes: 1024 * 1024 }),
+    (error) => error?.code === 'REPLAY_OVERFLOW' && error?.status === 413,
+  )
 })

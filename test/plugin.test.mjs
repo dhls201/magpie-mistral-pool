@@ -998,6 +998,55 @@ test('createAutoFetch leaves a 429 alone instead of spending the other pool', as
   assert.equal(directCalls, 0)
 })
 
+test('createAutoFetch hands a replay overflow back instead of billing the API pool', async () => {
+  let cooled = 0
+  let directCalls = 0
+  const fetchAuto = autoFetchFor({
+    getBridge: () => ({
+      fetch: async () => {
+        throw Object.assign(
+          new Error('The history transcript exceeds the 4194304-byte replay budget; refusing to send a silently truncated prompt'),
+          { code: 'REPLAY_OVERFLOW', status: 413 },
+        )
+      },
+    }),
+    directFetch: async () => {
+      directCalls += 1
+      return new Response('direct', { status: 200 })
+    },
+    onQuotaExhausted: () => { cooled += 1 },
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(response.status, 413)
+  assert.equal((await response.json()).error.code, 'REPLAY_OVERFLOW')
+  assert.equal(cooled, 0)
+  assert.equal(directCalls, 0)
+})
+
+test('createAutoFetch keeps a rate limit on ACP even when the text mentions quota', async () => {
+  let cooled = 0
+  let directCalls = 0
+  const fetchAuto = autoFetchFor({
+    getBridge: () => ({
+      fetch: async () => {
+        throw Object.assign(new Error('quota of 60 requests per minute exceeded'), {
+          code: 'RATE_LIMIT',
+          status: 429,
+        })
+      },
+    }),
+    directFetch: async () => {
+      directCalls += 1
+      return new Response('direct', { status: 200 })
+    },
+    onQuotaExhausted: () => { cooled += 1 },
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(response.status, 429)
+  assert.equal(cooled, 0)
+  assert.equal(directCalls, 0)
+})
+
 test('createAutoFetch rethrows a caller abort but keeps an internal abort as JSON', async () => {
   const aborted = Object.assign(new Error('aborted'), { code: 'ABORTED', status: 499 })
   const fetchAuto = autoFetchFor({
@@ -1187,6 +1236,15 @@ test('classifyAcpError tells a dead key from a spent pool and a missing CLI', ()
   assert.equal(classifyAcpError(withCode('AUTH_OR_QUOTA', 402, '401 Unauthorized')), 'auth')
   assert.equal(classifyAcpError(withCode('AUTH_OR_QUOTA', 402, 'Invalid API key provided')), 'auth')
   assert.equal(classifyAcpError(withCode('AUTH_OR_QUOTA', 402, '402 payment required')), 'quota')
+  // A locally-detected limit is not a spent allowance: the client has to
+  // compact or slow down, and the other pool must stay untouched.
+  assert.equal(
+    classifyAcpError(withCode('REPLAY_OVERFLOW', 413, 'The history transcript exceeds the 4194304-byte replay budget; refusing to send a silently truncated prompt')),
+    'other',
+  )
+  assert.equal(classifyAcpError(withCode('RATE_LIMIT', 429, 'quota of 60 requests per minute exceeded')), 'other')
+  assert.equal(classifyAcpError(withCode('CONTEXT_WINDOW', 400, 'billing window is full')), 'other')
+  assert.equal(classifyAcpError(withCode('REFUSAL', 400, 'payment policy')), 'other')
   // A CLI that is not there is an environment problem, not a quota one.
   assert.equal(classifyAcpError(withCode('CLI_NOT_FOUND', 500, 'vibe-acp not found')), 'unavailable')
   assert.equal(classifyAcpError(withCode('ENOENT')), 'unavailable')

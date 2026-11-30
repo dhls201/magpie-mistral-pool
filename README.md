@@ -107,6 +107,7 @@ vibe-acp --version
 | `sessionsDir` | 按 key 哈希派生 | ACP 会话存储基目录，实际存储根为 `<基目录>/<keyId>/sessions`（默认 `~/.magpie-mistral-pool/<keyId>/sessions`）；它决定系统提示词里的插件路径，运行期间保持稳定 |
 | `sessionRetentionDays` | 30 | 会话存储按 mtime 清理超过 N 天的历史条目（0 关闭） |
 | `maxSavedSessions` | 200 | 会话存储最多保留最新 N 条记录（0 关闭） |
+| `maxReplayBytes` | 4194304 | 冷重建时允许回放的历史字节预算；超过就返回 413 让客户端压缩后重试，绝不静默截断 |
 | `firstOutputMs` | 720000 | 首字节预算 |
 | `idleMs` | 300000 | 流式 chunk 之间的空闲预算 |
 | `includeApiSurface` | `false` | 是否放出 `codestral` / `ministral` / `pixtral`；也可在 Magpie 面板的 `Show API-surface models` 开关实时切换 |
@@ -152,7 +153,7 @@ vibe-acp --version
 - **2026-12-01 起**，非 Mistral 产品的直连 API 调用计 **$30 API 额度**，不再吃 **$300 Vibe 额度**。
 - `acp` 引擎跑官方 CLI，计 **$300 Monthly Vibe**；`$30` 池用尽时它照常可用。
 - `direct` 引擎不会伪装 Vibe 客户端去够 `$300` 池。
-- `auto` 引擎先吃 **$300 Monthly Vibe**，只在 ACP 不可用（402、没装 CLI、key 属于纯 API、请求的是 API-surface 模型）时才回落 **$30 API 额度**；402 后先冷却 5 min，再由后台计费核对把冷却延长到 `min(reset_at, 6 h)`，额度恢复（重置或开 PAYG）会自动解除。
+- `auto` 引擎先吃 **$300 Monthly Vibe**，只在 ACP 不可用（402、没装 CLI、key 属于纯 API、请求的是 API-surface 模型）时才回落 **$30 API 额度**；402 后先冷却 5 min，再由后台计费核对把冷却延长到 `min(reset_at, 6 h)`，额度恢复（重置或开 PAYG）会自动解除。本地原因是 413（含 `REPLAY_OVERFLOW`）、429、400 这类带状态码的错误一律原样返回，既不算额度问题也不回落。
 - 用量卡在 `auto` 下按「这轮实际会扣哪本账」置顶：ACP 可用时是 Vibe，不可用或禁用回落时才翻到 API；`disable_acp_fallback` 打开时始终按 Vibe 计。
 - `/billing/budget` 对缺少 `see_org_inference_usage` 权限的成员可能返回 403；此时降级为只显示套餐，用量卡不会坏。
 
@@ -206,12 +207,12 @@ magpie group set <group> stays=session
 
 从 v0.1.4 起，客户端在 context 高位（90%+）触发的压缩改写也不会冷启动：桥接器识别
 "fingerprint 未变、仅历史 digest 变化"的改写，把改写后的全量历史带一段说明回放进
-同一个温热子进程，前缀缓存与进程都保持热态；超过 1 MiB 的重放会显式返回 413
+同一个温热子进程，前缀缓存与进程都保持热态；超过重放预算（v0.1.12 起默认 4 MiB）会显式返回 413
 REPLAY_OVERFLOW，不再静默截断把模型留在残缺上下文里。
 
 从 v0.1.5 起，两个残留边界也收口：温热子进程自身上下文顶满（上游返回
 CONTEXT_WINDOW / -31004）时自动冷重建干净的子进程，不再在满载会话上反复重试陷入
-死循环；增量续跑路径里放不进 1 MiB 提示预算的单条超长消息同样返回 413
+死循环；增量续跑路径里放不进同一重放预算的单条超长消息同样返回 413
 REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
 
 从 v0.1.6 起，修复了会让客户端在约 90% 上下文附近反复 60 s 压缩的死循环。`prompt_tokens`
@@ -239,6 +240,12 @@ REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
 默认带官方 CLI 的 UA，聊天请求仍然不带任何 UA。合并了两处工程卫生问题：ACP 桥现在随插件 `close()`
 一并回收，“CLI 起不来”的空桥会被就地淘汰，测试套件不再泄漏子进程与回环端口。
 
+从 v0.1.11 / v0.1.12 起，`auto` 的回落判定不再被报错文案骗到：`REPLAY_OVERFLOW`、`CONTEXT_WINDOW`、
+`REFUSAL`、`RATE_LIMIT`、`TIMEOUT` 等已经带状态码的错误一律原样返回客户端（不冷却、不回落），
+所以“replay budget 超了”不会再被当成额度耗尽去扣 `$30`。冷重建的历史预算从 1 MiB 提到 4 MiB，
+可用 `maxReplayBytes` 调整；`disable_acp_fallback` 覆盖 402、缺 CLI 与超 32 MiB 不可回放三种情况；
+`maxSessions` 默认从 4 提到 8，四个窗口加一次压缩不再撞 `503 MAX_SESSIONS`。
+
 ## 排错
 
 | 现象 | 处理 |
@@ -249,7 +256,7 @@ REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
 | `/billing/budget` 403 | 缺少组织用量权限时的预期行为，卡片只显示套餐 |
 | 429 | 走 Magpie 自己的重试语义，插件不发明冷却 |
 | 499 / 会话中断 | 客户端主动取消或其自身超时（网关日志里多数 <200ms 撤回，上游看不到原因）；v0.1.3 起不再杀 ACP 子进程，重试在温热会话上续跑 |
-| 413 REPLAY_OVERFLOW | 客户端压缩后的历史超过 1 MiB 重放预算，或增量路径单条消息放不进 1 MiB 提示预算；在客户端侧进一步精简后重试，子进程与缓存保持热态 |
+| 413 REPLAY_OVERFLOW | 客户端压缩后的历史超过 `maxReplayBytes`（默认 4 MiB），或增量路径单条消息放不进同一预算；在客户端侧进一步精简后重试，子进程与缓存保持热态。`auto` 不会把它当额度耗尽去动用 `$30` 池 |
 | 超时 | 调大 `firstOutputMs` / `idleMs`；首字节前超时是 `TRANSPORT_TIMEOUT_FIRST_OUTPUT`，流卡住是 `TRANSPORT_TIMEOUT_IDLE`；也要确认代理可达 |
 | 代理没生效 | 先看日志里的 `proxy: <source> <url>`，只有 `option` / `environment` / `windows` 才算命中；只配了 PAC 的系统代理不解析，会按直连处理，不确定就直接填 `proxyUrl`。Node 下还需要装 `undici` |
 | 面板还是旧额度 | GUI 缓存，重开设置页或重启 Magpie 插件宿主 |

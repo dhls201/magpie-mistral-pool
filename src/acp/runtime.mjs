@@ -21,6 +21,7 @@ import {
   vibeGroupName,
 } from './config.mjs'
 import {
+  DEFAULT_MAX_REPLAY_BYTES,
   buildReplayText,
   chunk,
   completion,
@@ -363,6 +364,9 @@ export class AcpBridge {
     this.lastPrune = 0
     this.pruneInFlight = false
     this.warnedSampling = false
+    this.maxReplayBytes = Number(options.maxReplayBytes) > 0
+      ? Number(options.maxReplayBytes)
+      : DEFAULT_MAX_REPLAY_BYTES
     this.bridge = new McpBridge({
       listTools: (tenantKey) => this.#listTools(tenantKey),
       callTool: (request) => this.#callTool(request),
@@ -506,12 +510,12 @@ export class AcpBridge {
             {
               type: 'text',
               text: plan.softRebuild
-                ? `${SOFT_REPLAY_NOTE}\n\n${buildReplayText({ system: split.system, tools: request.tools, serverName: conv.serverName, history: plan.history, input: plan.input })}`
-                : buildReplayText({ system: split.system, tools: request.tools, serverName: conv.serverName, history: plan.history, input: plan.input }),
+                ? `${SOFT_REPLAY_NOTE}\n\n${buildReplayText({ system: split.system, tools: request.tools, serverName: conv.serverName, history: plan.history, input: plan.input, maxBytes: this.maxReplayBytes })}`
+                : buildReplayText({ system: split.system, tools: request.tools, serverName: conv.serverName, history: plan.history, input: plan.input, maxBytes: this.maxReplayBytes }),
             },
             ...(spec.supportsImages ? promptImages(plan.input) : []),
           ]
-        : toPromptBlocks(plan.input, { supportsImages: spec.supportsImages })
+        : toPromptBlocks(plan.input, { supportsImages: spec.supportsImages, maxBytes: this.maxReplayBytes })
 
       conv.prevDigests = conv.knownDigests
       conv.knownDigests = split.messages.map(digestMessage)

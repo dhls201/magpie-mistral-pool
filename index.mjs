@@ -379,13 +379,30 @@ function tagEngine(response, engine) {
 }
 
 const ACP_UNAVAILABLE_CODES = new Set(['ACP_UNAVAILABLE', 'CLI_NOT_FOUND', 'ENOENT', 'EACCES'])
+// Codes whose HTTP status already says what happened. Guessing from their text
+// would silence an honest 400/413/429 into a quota answer: a "replay budget"
+// overflow must not read as a spent allowance, and a rate limit must never
+// spend the other pool.
+const ACP_PASSTHROUGH_CODES = new Set([
+  'REPLAY_OVERFLOW',
+  'CONTEXT_WINDOW',
+  'REFUSAL',
+  'BAD_REQUEST',
+  'RATE_LIMIT',
+  'TIMEOUT',
+  'EMPTY_RESPONSE',
+  'MAX_SESSIONS',
+  'ABORTED',
+])
 const QUOTA_HINTS = /quota|insufficient|credit|billing|budget|exhaust|payment|402/i
 const AUTH_HINTS = /unauthori[sz]ed|invalid[_ ]?api[_ ]?key|forbidden|401/i
 
 /**
  * Split the ACP layer's `AUTH_OR_QUOTA` into the two things it hides: a dead
  * key (never cooled down, the bridge is dropped instead) and a spent allowance
- * (cool down and let the direct engine take over).
+ * (cool down and let the direct engine take over). Everything the ACP layer has
+ * already labelled keeps its own status: only an unlabelled error may be read
+ * from its wording.
  */
 function classifyAcpError(error) {
   const status = Number(error?.status)
@@ -399,9 +416,14 @@ function classifyAcpError(error) {
     if (AUTH_HINTS.test(message) && !QUOTA_HINTS.test(message)) return 'auth'
     return 'quota'
   }
+  // A local limit (oversized replay, full context window, refusal, rate limit)
+  // belongs to the caller; falling back would spend the other pool on it.
+  if (ACP_PASSTHROUGH_CODES.has(code)) return 'other'
   if (status === 402 || code === 'QUOTA') return 'quota'
-  if (status === 401 || code === 'AUTH_INVALID') return 'auth'
+  if (status === 401 || code === 'AUTH_INVALID' || code === 'AUTH') return 'auth'
   if (ACP_UNAVAILABLE_CODES.has(code)) return 'unavailable'
+  // Any other 4xx already means what it says.
+  if (status >= 400 && status < 500) return 'other'
   if (QUOTA_HINTS.test(message)) return 'quota'
   if (AUTH_HINTS.test(message)) return 'auth'
   return 'other'

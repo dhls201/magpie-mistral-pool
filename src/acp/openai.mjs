@@ -5,7 +5,11 @@ import { createHash } from 'node:crypto'
 import { vibeGroupName } from './config.mjs'
 
 const EMPTY_INPUT = 'Continue the task from the latest tool results above.'
-const MAX_REPLAY_BYTES = 1024 * 1024
+// A cold replay is rebuilt from scratch, so its size is capped here. The Vibe
+// surface models take a 1M-token context, so 4 MiB of transcript is well inside
+// it. A 1 MiB cap used to refuse ordinary long sessions, and under engine
+// "auto" that refusal was mistaken for a spent pool and billed the API credits.
+export const DEFAULT_MAX_REPLAY_BYTES = 4 * 1024 * 1024
 
 export function decodeBody(body) {
   if (body === undefined || body === null) return ''
@@ -210,7 +214,14 @@ export function formatToolCatalog(tools, serverName) {
   return lines.join('\n')
 }
 
-export function buildReplayText({ system, tools, serverName, history, input }) {
+export function buildReplayText({
+  system,
+  tools,
+  serverName,
+  history,
+  input,
+  maxBytes = DEFAULT_MAX_REPLAY_BYTES,
+}) {
   const context = [
     '<magpie_context>',
     'You are the model backend of a Magpie session. Magpie owns the conversation, tools, and permissions.',
@@ -223,16 +234,16 @@ export function buildReplayText({ system, tools, serverName, history, input }) {
   const header = `${context}${catalog ? `\n\n${catalog}` : ''}${system ? `\n\n<magpie_system>\n${system}\n</magpie_system>` : ''}`
   const historyText = renderTranscript(history)
   const inputText = renderTranscript(input) || `<user>\n${EMPTY_INPUT}\n</user>`
-  if (historyText && Buffer.byteLength(historyText, 'utf8') > MAX_REPLAY_BYTES) {
-    throw replayOverflowError('history', MAX_REPLAY_BYTES)
+  if (historyText && Buffer.byteLength(historyText, 'utf8') > maxBytes) {
+    throw replayOverflowError('history', maxBytes)
   }
   const combined = [
     header,
     historyText ? `<magpie_history>\n${historyText}\n</magpie_history>` : '',
     `<magpie_input>\n${inputText}\n</magpie_input>`,
   ].filter(Boolean).join('\n\n')
-  if (Buffer.byteLength(combined, 'utf8') > MAX_REPLAY_BYTES + 64 * 1024) {
-    throw replayOverflowError('replay', MAX_REPLAY_BYTES + 64 * 1024)
+  if (Buffer.byteLength(combined, 'utf8') > maxBytes + 64 * 1024) {
+    throw replayOverflowError('replay', maxBytes + 64 * 1024)
   }
   return combined
 }
@@ -246,7 +257,7 @@ function replayOverflowError(part, budget) {
   return error
 }
 
-export function toPromptBlocks(messages, { supportsImages = true, maxBytes = MAX_REPLAY_BYTES } = {}) {
+export function toPromptBlocks(messages, { supportsImages = true, maxBytes = DEFAULT_MAX_REPLAY_BYTES } = {}) {
   const blocks = []
   let used = 0
   for (const message of messages) {
