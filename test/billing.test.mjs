@@ -6,6 +6,7 @@ import {
   fetchBilling,
   poolForKeyType,
   resetSpan,
+  selectAutoCountingPool,
   usageFromBilling,
 } from '../src/billing.mjs'
 
@@ -131,4 +132,47 @@ test('fetchBilling rethrows a caller abort instead of reporting unreachable', as
       fetch: async () => { throw new DOMException('aborted', 'AbortError') },
     }),
   )
+})
+
+test('selectAutoCountingPool leads with whichever pool can still be spent', () => {
+  const fresh = { usage_percentage: 12.5, initial_budget: 300 }
+  const spent = { usage_percentage: 100, initial_budget: 300 }
+  const apiFresh = { usage_percentage: 1.27, initial_budget: 30 }
+  const apiSpent = { usage_percentage: 100, initial_budget: 30 }
+  const budget = (vibe, api) => ({ budget: { vibe_budget: vibe, api_budget: api } })
+  const vibe = { keyType: "vibe" }
+
+  // An API key never reaches the Monthly Vibe allowance.
+  assert.equal(selectAutoCountingPool(budget(fresh, apiFresh), { keyType: 'api' }), 'api_budget')
+  // Nothing spent yet: the $300 allowance is what the card leads with.
+  assert.equal(selectAutoCountingPool(budget(fresh, apiFresh), vibe), 'vibe_budget')
+  // Allowance gone, credits left: the card flips to the $30 pool.
+  assert.equal(selectAutoCountingPool(budget(spent, apiFresh), vibe), 'api_budget')
+  // Nothing left anywhere: stay on the pool the engine really bills.
+  assert.equal(selectAutoCountingPool(budget(spent, apiSpent), vibe), 'vibe_budget')
+  // Pay-as-you-go overage keeps the allowance usable past 100%.
+  assert.equal(
+    selectAutoCountingPool(
+      { ...budget(spent, apiFresh), subscription: { vibe_payg_enabled: true } },
+      vibe,
+    ),
+    'vibe_budget',
+  )
+  // A host without vibe-acp can only spend API credits.
+  assert.equal(selectAutoCountingPool(budget(fresh, apiFresh), vibe, { acpAvailable: false }), 'api_budget')
+})
+
+test('usageFromBilling explains an inactive subscription with the API detail', () => {
+  const detailed = usageFromBilling({
+    subscription: null,
+    budget: null,
+    subscriptionStatus: 402,
+    budgetStatus: 402,
+    budgetDetail: 'no active subscription',
+  })
+  assert.match(detailed.error, /inactive \(402\)/)
+  assert.match(detailed.error, /no active subscription/)
+
+  const bare = usageFromBilling({ subscription: null, budget: null, subscriptionStatus: 402, budgetStatus: 402 })
+  assert.match(bare.error, /admin\.mistral\.ai\/subscription/)
 })
