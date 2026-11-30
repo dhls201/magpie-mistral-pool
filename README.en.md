@@ -36,6 +36,8 @@ The same plugin can be loaded twice, each entry with its own id:
 
 A blank `providerId` falls back to `mistral-vibe`. The host keys credentials, config and usage by providerId, so the two entries never share a key slot.
 
+In the plugin list both entries render the package name from `package.json`, **Mistral Vibe (honest)** — that card reads the plugin package, so seeing two identical cards is expected. Tell the entries apart in the Provider view or on the usage card, where `config()` names them `Mistral Vibe (ACP · $300)` and `Mistral Vibe (API)`; set `providerName` to rename either.
+
 Reload the plugin host (or restart Magpie) after changing `engine` / `providerId`; a running UI can keep the old provider object cached.
 
 ## Install
@@ -111,6 +113,29 @@ How the bridge works:
 | `includeApiSurface` | `false` | also expose `codestral` / `ministral` / `pixtral`; also togglable live via the Magpie panel's `Show API-surface models` option |
 
 Environment: `VIBE_ACP_CMD` overrides the `vibe-acp` command; `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` take part in the proxy lookup described under *Proxy*.
+
+### Advanced options
+
+The options below only matter in specific situations; put them in the same entry's `options`:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `debug` | `false` | log `vibe-acp` stderr plus replay/cancel reasons (also the panel's `ACP debug` toggle under `acp`) |
+| `defaultModel` | `mistral-medium-latest` | fallback model when the request carries none (`acp` engine) |
+| `cancelSettleMs` | 5000 | how long a cancelled turn may take to unwind before the child is recycled |
+| `sourceVibeHome` | user home | source `VIBE_HOME` to copy config from; mainly for fixtures |
+| `baseUrl` | `https://api.mistral.ai/v1` | upstream API base |
+| `consoleBase` | `https://console.mistral.ai` | control-plane base (`whoami` / sign-in / billing) |
+| `whoamiTimeoutMs` | 5000 | `whoami` timeout |
+| `billingTimeoutMs` | 8000 | billing lookup timeout |
+| `modelsTimeoutMs` | 15000 | model catalog timeout |
+| `whoamiRetryMs` | 15000 | short cache TTL after a non-2xx `whoami` |
+| `userAgent` | plugin default | outbound `User-Agent` |
+| `keepAliveInitialDelayMs` | 30000 | TCP keepalive initial delay |
+| `maxRetriesBeforeFirstByte` | 0 | retries on a reset before the first byte; off by default so a request is never billed twice |
+| `pollEveryMs` | 3000 | browser sign-in poll interval |
+
+`fetch` / `proxyProbe` / `undiciLoader` / `log` are test injection points; leave them alone.
 
 ## Sign in
 

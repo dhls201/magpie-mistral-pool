@@ -34,6 +34,8 @@ Provider id：`mistral-vibe`，与 Magpie 内置的 `mistral` API key provider �
 
 第二个入口的 provider 名是 **Mistral Vibe (API)**；`providerId` 留空则回落 `mistral-vibe`。宿主按 providerId 隔离凭证、配置与用量，两个入口不会共用同一个 key 槽。
 
+插件管理列表里，两条 entry 都会显示 `package.json` 的插件名 **Mistral Vibe (honest)**——那张卡读的是插件包名，插件自己改不了，所以看到两张同名卡是预期行为。区分入口请进 Provider 视图或用量卡，那里按 `config()` 显示 `Mistral Vibe (ACP · $300)` 与 `Mistral Vibe (API)`；想换标题就设 `providerName`。
+
 改完 `engine` / `providerId` 后要重载插件宿主（或重启 Magpie），运行中的 UI 可能还缓存着旧的 provider 对象。
 
 ## 安装
@@ -109,6 +111,29 @@ vibe-acp --version
 | `includeApiSurface` | `false` | 是否放出 `codestral` / `ministral` / `pixtral`；也可在 Magpie 面板的 `Show API-surface models` 开关实时切换 |
 
 环境变量：`VIBE_ACP_CMD` 覆盖 `vibe-acp` 命令；`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` 参与下面的代理自动探测。
+
+### 高级选项
+
+下列选项只在特定场景需要，写法同上，直接放进同一条 entry 的 `options`：
+
+| 选项 | 默认 | 作用 |
+| --- | --- | --- |
+| `debug` | `false` | 打印 `vibe-acp` stderr 与重放/取消原因（`acp` 模式下也可用面板的 `ACP debug` 开关） |
+| `defaultModel` | `mistral-medium-latest` | 请求没带 `model` 时的兜底模型（`acp` 引擎） |
+| `cancelSettleMs` | 5000 | 客户端取消后等待上游收尾的时长，超时就重建子进程 |
+| `sourceVibeHome` | 用户目录 | 复制配置的源 `VIBE_HOME`；主要给测试夹具用 |
+| `baseUrl` | `https://api.mistral.ai/v1` | 上游 API 基址 |
+| `consoleBase` | `https://console.mistral.ai` | 控制面基址（`whoami` / 登录 / 计费） |
+| `whoamiTimeoutMs` | 5000 | `whoami` 超时 |
+| `billingTimeoutMs` | 8000 | 计费查询超时 |
+| `modelsTimeoutMs` | 15000 | 模型目录查询超时 |
+| `whoamiRetryMs` | 15000 | `whoami` 非 2xx 后的短缓存时长 |
+| `userAgent` | 插件默认值 | 出站 `User-Agent` |
+| `keepAliveInitialDelayMs` | 30000 | TCP keepalive 首包延迟 |
+| `maxRetriesBeforeFirstByte` | 0 | 首字节前的网络重置重试次数；默认关闭，避免重复扣费 |
+| `pollEveryMs` | 3000 | 浏览器登录的轮询间隔 |
+
+`fetch` / `proxyProbe` / `undiciLoader` / `log` 是测试注入点，正常使用不需要配。
 
 ## 登录
 

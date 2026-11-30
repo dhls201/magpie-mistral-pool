@@ -1,6 +1,6 @@
 # v0.1.6 实施计划：全生命周期加固、控制面修复与 Magpie 宿主原生集成
 
-> **文档状态**：已审查定稿（已并入审方 3 处修正及 2026-11-29 夜间实测定位到的 ACP 压缩死循环 P0 修复，等待实施授权；尚未改动源码）  
+> **历史文档（已归档）**：本计划已全部落地，实现见 `v0.1.6`–`v0.1.8` 发布说明（自 `docs/release-notes-v0.1.6.md` 起）。当前行为以根目录 [README.md](../README.md) 为准。  
 > **基线版本**：`v0.1.5`（commit `edef12e`，`npm test` 92/92 通过）  
 > **适用仓库**：`D:\workspaceAI\magpie-mistral-pool`（`@solary/magpie-mistral-pool`）
 
