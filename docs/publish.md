@@ -11,7 +11,7 @@
 | npm 名 | `@solary/magpie-mistral-pool`，版本 `0.1.11`（**尚未发布，可选通道**；当前以 GitHub 分发） |
 | Magpie 插件名 | `Mistral Vibe (honest)`；provider `mistral-vibe`（第二条入口 `mistral-vibe-api`） |
 | 已就绪 | 中英双 README（`README.md` / `README.en.md`）、MIT LICENSE、`magpie.*` 元数据、CI（ubuntu/windows/macos × node 20/22/24）、`v0.1.0`–`v0.1.11` 的 tag 与 Release（最新 `v0.1.11`） |
-| 已验证 | `node --test` 152/152（连跑两次、进程自行退出）；`npm pack --dry-run` 16 文件 / 72.5 kB，不含 `docs/`、`test/`、`fixtures/`、`scripts/`、实验 JSON；CI 三平台矩阵全绿 |
+| 已验证 | `node --test` 155/155（连跑两次、进程自行退出）；`npm pack --dry-run` 16 文件 / 73.1 kB，不含 `docs/`、`test/`、`fixtures/`、`scripts/`、实验 JSON；CI 三平台 × node 20/22/24 共 9 个 job 全绿 |
 | 待完成 | Discover 收录（topic 已加，等 `tagged` cron 下一次跑到）、市场 `registry.json` 精编 entry（可选） |
 
 ## 1. 推到 GitHub（已完成）
