@@ -98,7 +98,7 @@ test('the default export and config declare mistral-vibe, not mistral', async ()
   assert.equal(typeof plugin.server, 'function')
 
   const state = mockServer()
-  const hooks = await server({}, optionsFor(state))
+  const hooks = await server({}, optionsFor(state, { engine: 'direct' }))
   const cfg = { provider: {} }
   await hooks.config(cfg)
   const provider = cfg.provider['mistral-vibe']
@@ -162,7 +162,7 @@ test('options.providerId derives a second provider id for a side-by-side entry',
 })
 
 test('a blank options.providerId still declares mistral-vibe', async () => {
-  const hooks = await server({}, { providerId: '   ' })
+  const hooks = await server({}, { providerId: '   ', engine: 'direct' })
   const cfg = {}
   await hooks.config(cfg)
   assert.equal(cfg.provider['mistral-vibe'].name, 'Mistral Vibe')
@@ -219,7 +219,7 @@ test('auth.usage without a sign-in says so and does not throw', async () => {
 
 test('the loader signs, cleans headers and moves thinking', async () => {
   const state = mockServer()
-  const hooks = await server({}, optionsFor(state))
+  const hooks = await server({}, optionsFor(state, { engine: 'direct' }))
   const loader = await hooks.auth.loader(async () => ({ type: 'api', key: KEY }))
   assert.equal(loader.baseURL, 'http://mock.local/v1')
   assert.equal(loader.apiKey, KEY)
@@ -263,7 +263,7 @@ test('the loader signs, cleans headers and moves thinking', async () => {
 
 test('the loader reads a Request body and normalizes it too', async () => {
   const state = mockServer()
-  const hooks = await server({}, optionsFor(state))
+  const hooks = await server({}, optionsFor(state, { engine: 'direct' }))
   const loader = await hooks.auth.loader(async () => ({ key: KEY }))
   const body = JSON.stringify({
     model: 'deepseek-v4-1-flash-1017',
@@ -517,6 +517,7 @@ test('a cached ACP loader reopens after its bridge is evicted', async () => {
     const cleanup = await hooks.auth.usage(async () => ({ type: 'api', key: KEY }))
     assert.equal(cleanup.signIn, 'expired')
   } finally {
+    await hooks.close()
     for (const dir of [vibeHome, sessionsDir]) {
       try {
         rmSync(dir, { recursive: true, force: true })
@@ -566,7 +567,7 @@ test('provider.models and auth.usage abort when the caller signal is already can
 })
 
 test('auth.options declares a lower-case include_api_surface toggle and only acp adds acp_debug', async () => {
-  const direct = await server({}, {})
+  const direct = await server({}, { engine: 'direct' })
   assert.ok(Array.isArray(direct.auth.options))
   const include = direct.auth.options.find((option) => option.key === 'include_api_surface')
   assert.ok(include)
@@ -605,7 +606,7 @@ test('engine acp exposes auth.cli that detects the vibe-acp binary', async () =>
   const missing = await server({}, { engine: 'acp', vibeAcpPath: join(tmpdir(), 'definitely-missing-vibe-acp-xyz') })
   assert.equal(await missing.auth.cli.installed(), false)
 
-  const direct = await server({}, {})
+  const direct = await server({}, { engine: 'direct' })
   assert.equal(direct.auth.cli, undefined)
 })
 
@@ -635,4 +636,475 @@ test('a third direct entry derives its name from the provider id', async () => {
   const namedCfg = { provider: {} }
   await named.config(namedCfg)
   assert.equal(namedCfg.provider['mistral-vibe-lab'].name, 'Lab entry')
+})
+
+// ---- engine auto ----
+
+const autoBody = (text, model = 'mistral-medium-latest') => JSON.stringify({
+  model,
+  stream: false,
+  messages: [{ role: 'user', content: text }],
+})
+
+const CHAT_URL = 'https://api.mistral.ai/v1/chat/completions'
+
+const autoOptions = (state, extra = {}) => optionsFor(state, {
+  engine: 'auto',
+  proxyUrl: 'none',
+  // An explicit path plus the injected flag keeps the probe out of the test:
+  // a developer machine with a real vibe-acp must not change the outcome.
+  vibeAcpPath: process.execPath,
+  vibeAcpArgs: [fake],
+  vibeAcpAvailable: true,
+  ...extra,
+})
+
+const autoDirs = () => {
+  const stamp = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  return {
+    vibeHome: join(tmpdir(), `magpie-auto-home-${stamp}`),
+    sessionsDir: join(tmpdir(), `magpie-auto-sessions-${stamp}`),
+  }
+}
+
+const cleanupDirs = (dirs) => {
+  for (const dir of [dirs.vibeHome, dirs.sessionsDir]) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // the bridge may still be releasing a Windows file handle
+    }
+  }
+}
+
+test('resolveEngine keeps acp and direct and makes auto the default', () => {
+  const { resolveEngine } = _internal
+  assert.equal(resolveEngine('acp'), 'acp')
+  assert.equal(resolveEngine(' ACP '), 'acp')
+  assert.equal(resolveEngine('direct'), 'direct')
+  assert.equal(resolveEngine('auto'), 'auto')
+  assert.equal(resolveEngine(''), 'auto')
+  assert.equal(resolveEngine(undefined), 'auto')
+  assert.equal(resolveEngine('bogus'), 'auto')
+})
+
+test('engine auto names itself and keeps the Vibe model surface', async () => {
+  const hooks = await server({}, { engine: 'auto' })
+  const cfg = { provider: {} }
+  await hooks.config(cfg)
+  assert.equal(cfg.provider['mistral-vibe'].name, 'Mistral Vibe (Auto)')
+  assert.ok(cfg.provider['mistral-vibe'].models['deepseek-v4-1-flash-1017'])
+
+  const custom = await server({}, { engine: 'auto', providerId: 'mistral-vibe-both' })
+  const customCfg = { provider: {} }
+  await custom.config(customCfg)
+  assert.equal(customCfg.provider['mistral-vibe-both'].name, 'Mistral Vibe (Auto · mistral-vibe-both)')
+
+  // auto keeps the ACP diagnostics toggle and adds the fallback escape hatch.
+  const keys = hooks.auth.options.map((option) => option.key)
+  assert.ok(keys.includes('acp_debug'))
+  assert.ok(keys.includes('disable_acp_fallback'))
+})
+
+test('engine auto serves a chat from vibe-acp and marks the response', async () => {
+  const dirs = autoDirs()
+  const state = mockServer({ planType: 'CHAT' })
+  const hooks = await server({}, autoOptions(state, { sourceVibeHome: dirs.vibeHome, sessionsDir: dirs.sessionsDir }))
+  try {
+    const loader = await hooks.auth.loader(async () => ({ type: 'api', key: KEY }))
+    const response = await loader.fetch(CHAT_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-session-id': 'auto-acp' },
+      body: autoBody('hello from auto'),
+    })
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('x-magpie-engine'), 'acp')
+    assert.match(await response.text(), /ok:turn=1/)
+    // Nothing was spent on the Platform API for a chat that ACP served.
+    assert.equal(state.requests.some((request) => request.path === '/v1/chat/completions'), false)
+  } finally {
+    await hooks.close()
+    cleanupDirs(dirs)
+  }
+})
+
+test('engine auto falls back to the API pool on a vibe-acp 402 and cools ACP down', async () => {
+  const dirs = autoDirs()
+  const state = mockServer({ planType: 'CHAT' })
+  const base = state.fetchImpl
+  state.fetchImpl = async (input, init) => {
+    const url = new URL(typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input))
+    if (url.pathname === '/v1/billing/subscription') {
+      // No pay-as-you-go overage: 100% really does mean the pool is spent, so
+      // the background probe has to keep the cooldown instead of lifting it.
+      return json({ plan_name: 'Vibe Pro', vibe_payg_enabled: false })
+    }
+    if (url.pathname === '/v1/billing/budget') {
+      // The Monthly Vibe allowance really is spent, so the cooldown holds.
+      return json({
+        vibe_budget: { usage_percentage: 100, initial_budget: 300, reset_at: RESET, payg_enabled: false },
+        api_budget: { usage_percentage: 1.27, initial_budget: 30, reset_at: RESET },
+      })
+    }
+    return base(input, init)
+  }
+  const logs = []
+  const hooks = await server({}, autoOptions(state, {
+    sourceVibeHome: dirs.vibeHome,
+    sessionsDir: dirs.sessionsDir,
+    log: (level, message) => logs.push(`${level}: ${message}`),
+  }))
+  try {
+    const loader = await hooks.auth.loader(async () => ({ type: 'api', key: KEY }))
+    const first = await loader.fetch(CHAT_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-session-id': 'auto-402' },
+      body: autoBody('TRIGGER_402 please'),
+    })
+    assert.equal(first.status, 200)
+    assert.equal(first.headers.get('x-magpie-engine'), 'direct')
+    assert.match(await first.text(), /chatcmpl-1/)
+    assert.ok(logs.some((line) => line.startsWith('warn: engine auto:')))
+
+    // Let the background billing probe settle, then a second turn must not
+    // touch vibe-acp again while the cooldown is in force.
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    const second = await loader.fetch(CHAT_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-session-id': 'auto-402' },
+      body: autoBody('again'),
+    })
+    assert.equal(second.headers.get('x-magpie-engine'), 'direct')
+    assert.match(await second.text(), /chatcmpl-1/)
+  } finally {
+    await hooks.close()
+    cleanupDirs(dirs)
+  }
+})
+
+test('engine auto treats a missing CLI as "use the API pool" and stops retrying', async () => {
+  const state = mockServer({ planType: 'CHAT' })
+  const logs = []
+  const hooks = await server({}, optionsFor(state, {
+    engine: 'auto',
+    proxyUrl: 'none',
+    // Force the attempt even though the path cannot exist: the bridge has to
+    // surface CLI_NOT_FOUND for the fallback to be exercised.
+    vibeAcpPath: join(tmpdir(), `definitely-missing-vibe-acp-${process.pid}.exe`),
+    vibeAcpAvailable: () => true,
+    log: (level, message) => logs.push(`${level}: ${message}`),
+  }))
+  const loader = await hooks.auth.loader(async () => ({ type: 'api', key: KEY }))
+  const first = await loader.fetch(CHAT_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-session-id': 'auto-cli' },
+    body: autoBody('hello'),
+  })
+  assert.equal(first.status, 200)
+  assert.equal(first.headers.get('x-magpie-engine'), 'direct')
+  assert.ok(logs.some((line) => /CLI_NOT_FOUND/.test(line)))
+
+  const second = await loader.fetch(CHAT_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-session-id': 'auto-cli' },
+    body: autoBody('again'),
+  })
+  assert.equal(second.headers.get('x-magpie-engine'), 'direct')
+})
+
+test('engine auto sends an API key straight to the Platform API', async () => {
+  const state = mockServer({ planType: 'API' })
+  const hooks = await server({}, autoOptions(state))
+  // Warm the key type the way provider.models does before the first chat.
+  await hooks.provider.models({ models: {} }, { auth: { key: KEY } })
+  const loader = await hooks.auth.loader(async () => ({ type: 'api', key: KEY }))
+  const response = await loader.fetch(CHAT_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: autoBody('hello'),
+  })
+  assert.equal(response.headers.get('x-magpie-engine'), 'direct')
+})
+
+test('engine auto sends API-surface models straight to the Platform API', async () => {
+  const state = mockServer({ planType: 'CHAT' })
+  const hooks = await server({}, autoOptions(state))
+  const loader = await hooks.auth.loader(async () => ({ type: 'api', key: KEY }))
+  const response = await loader.fetch(CHAT_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: autoBody('hello', 'codestral-latest'),
+  })
+  assert.equal(response.headers.get('x-magpie-engine'), 'direct')
+})
+
+test('engine auto leads the usage card with the pool it can actually spend', async () => {
+  const state = mockServer({ planType: 'CHAT' })
+  const down = await server({}, autoOptions(state, { vibeAcpAvailable: false }))
+  const usage = await down.auth.usage(async () => ({ type: 'api', key: KEY }))
+  const api = usage.windows.find((window) => window.name === 'Platform API credits')
+  const vibe = usage.windows.find((window) => window.name === 'Monthly Vibe')
+  assert.equal(api.aside, undefined)
+  assert.equal(vibe.aside, true)
+
+  // With the fallback switched off the card stays on the Vibe pool on purpose.
+  const pinned = await server(
+    { magpie: { option: (_pid, key) => (key === 'disable_acp_fallback' ? true : undefined) } },
+    autoOptions(state, { vibeAcpAvailable: false }),
+  )
+  const pinnedUsage = await pinned.auth.usage(async () => ({ type: 'api', key: KEY }))
+  assert.equal(pinnedUsage.windows.find((window) => window.name === 'Monthly Vibe').aside, undefined)
+  assert.equal(pinnedUsage.windows.find((window) => window.name === 'Platform API credits').aside, true)
+})
+
+test('the control plane speaks as the CLI while chat requests stay anonymous', async () => {
+  const state = mockServer()
+  const hooks = await server({}, optionsFor(state, { engine: 'direct' }))
+  await hooks.provider.models({ models: {} }, { auth: { key: KEY } })
+  const whoami = state.requests.find((request) => request.path === '/api/vibe/whoami')
+  assert.equal(whoami.headers.get('user-agent'), 'mistral-client-python/Mistral-Vibe/3.1.5')
+
+  const loader = await hooks.auth.loader(async () => ({ type: 'api', key: KEY }))
+  await loader.fetch('http://mock.local/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: autoBody('hi'),
+  })
+  assert.equal(state.requests.at(-1).headers.get('user-agent'), null)
+
+  const custom = mockServer()
+  const withAgent = await server({}, optionsFor(custom, { engine: 'direct', userAgent: 'my-agent/9' }))
+  await withAgent.provider.models({ models: {} }, { auth: { key: KEY } })
+  assert.equal(
+    custom.requests.find((request) => request.path === '/api/vibe/whoami').headers.get('user-agent'),
+    'my-agent/9',
+  )
+})
+
+// ---- engine auto, unit level ----
+
+const autoFetchFor = (overrides = {}) => _internal.createAutoFetch({
+  getBridge: () => ({ fetch: async () => new Response('acp', { status: 200 }) }),
+  directFetch: async () => new Response('direct', { status: 200 }),
+  shouldUseDirect: () => '',
+  ...overrides,
+})
+
+test('createAutoFetch tags a chat with the engine that served it', async () => {
+  const seen = []
+  const fetchAuto = autoFetchFor({
+    getBridge: () => ({
+      fetch: async (url, init) => {
+        seen.push({ url, init })
+        return new Response('acp', { status: 200 })
+      },
+    }),
+    directFetch: async () => {
+      throw new Error('the direct engine must not run')
+    },
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(await response.text(), 'acp')
+  assert.equal(response.headers.get('x-magpie-engine'), 'acp')
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].url, CHAT_URL)
+})
+
+test('createAutoFetch falls back on a 402 response and cools the pool down', async () => {
+  let cooled = 0
+  const fetchAuto = autoFetchFor({
+    getBridge: () => ({ fetch: async () => new Response('nope', { status: 402 }) }),
+    onQuotaExhausted: () => { cooled += 1 },
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(await response.text(), 'direct')
+  assert.equal(response.headers.get('x-magpie-engine'), 'direct')
+  assert.equal(cooled, 1)
+})
+
+test('createAutoFetch falls back on every "vibe-acp is not here" code', async () => {
+  for (const code of ['CLI_NOT_FOUND', 'ENOENT', 'EACCES', 'ACP_UNAVAILABLE']) {
+    let unavailable = 0
+    const fetchAuto = autoFetchFor({
+      getBridge: () => ({
+        fetch: async () => {
+          throw Object.assign(new Error(`${code} happened`), { code })
+        },
+      }),
+      onUnavailable: () => { unavailable += 1 },
+    })
+    const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+    assert.equal(response.headers.get('x-magpie-engine'), 'direct', code)
+    assert.equal(unavailable, 1, code)
+  }
+})
+
+test('createAutoFetch reports a dead key without touching the API pool', async () => {
+  let authInvalid = 0
+  let directCalls = 0
+  const fetchAuto = autoFetchFor({
+    getBridge: () => ({
+      fetch: async () => {
+        throw Object.assign(new Error('invalid api key'), { code: 'AUTH', status: 401 })
+      },
+    }),
+    directFetch: async () => {
+      directCalls += 1
+      return new Response('direct', { status: 200 })
+    },
+    onAuthInvalid: () => { authInvalid += 1 },
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(response.status, 401)
+  assert.equal(authInvalid, 1)
+  assert.equal(directCalls, 0)
+})
+
+test('createAutoFetch leaves a 429 alone instead of spending the other pool', async () => {
+  let directCalls = 0
+  const fetchAuto = autoFetchFor({
+    getBridge: () => ({
+      fetch: async () => {
+        throw Object.assign(new Error('rate limited'), { code: 'RATE_LIMIT', status: 429 })
+      },
+    }),
+    directFetch: async () => {
+      directCalls += 1
+      return new Response('direct', { status: 200 })
+    },
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(response.status, 429)
+  assert.equal(directCalls, 0)
+})
+
+test('createAutoFetch rethrows a caller abort but keeps an internal abort as JSON', async () => {
+  const aborted = Object.assign(new Error('aborted'), { code: 'ABORTED', status: 499 })
+  const fetchAuto = autoFetchFor({
+    getBridge: () => ({
+      fetch: async () => {
+        throw aborted
+      },
+    }),
+  })
+
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(
+    fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi'), signal: controller.signal }),
+    /aborted/,
+  )
+
+  const internal = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(internal.status, 499)
+  assert.equal((await internal.json()).error.code, 'ABORTED')
+})
+
+test('createAutoFetch sends non-chat paths straight to the direct engine', async () => {
+  let bridgeCalls = 0
+  let directUrl = ''
+  const fetchAuto = autoFetchFor({
+    getBridge: () => {
+      bridgeCalls += 1
+      return { fetch: async () => new Response('acp', { status: 200 }) }
+    },
+    directFetch: async (url) => {
+      directUrl = url
+      return new Response('models', { status: 200 })
+    },
+  })
+  const response = await fetchAuto('https://api.mistral.ai/v1/models', { method: 'GET' })
+  assert.equal(await response.text(), 'models')
+  assert.equal(bridgeCalls, 0)
+  assert.equal(directUrl, 'https://api.mistral.ai/v1/models')
+})
+
+test('createAutoFetch honours shouldUseDirect and reuses the buffered body', async () => {
+  const seen = []
+  const fetchAuto = autoFetchFor({
+    getBridge: () => {
+      throw new Error('the ACP engine must not run')
+    },
+    directFetch: async (url, init) => {
+      seen.push(init.body)
+      return new Response('direct', { status: 200 })
+    },
+    shouldUseDirect: ({ model }) => (model === 'codestral-latest' ? 'api-surface-model' : ''),
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi', 'codestral-latest') })
+  assert.equal(response.headers.get('x-magpie-engine'), 'direct')
+  assert.equal(seen.length, 1)
+  assert.equal(JSON.parse(String(seen[0])).model, 'codestral-latest')
+})
+
+test('createAutoFetch never materialises a body above the buffering limit', async () => {
+  let bridgeCalls = 0
+  let received = ''
+  const fetchAuto = autoFetchFor({
+    getBridge: () => {
+      bridgeCalls += 1
+      return { fetch: async () => new Response('acp', { status: 200 }) }
+    },
+    directFetch: async (_url, init) => {
+      received = await new Response(init.body).text()
+      return new Response('direct', { status: 200 })
+    },
+  })
+  const request = new Request(CHAT_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'content-length': String(33 * 1024 * 1024) },
+    body: 'tiny but declared huge',
+  })
+  const response = await fetchAuto(request)
+  assert.equal(response.headers.get('x-magpie-engine'), 'direct')
+  assert.equal(received, 'tiny but declared huge')
+  assert.equal(bridgeCalls, 0)
+})
+
+test('createAutoFetch tees an oversized stream so the fallback still sees it whole', async () => {
+  const chunk = new Uint8Array(1024 * 1024)
+  let produced = 0
+  let bridgeCalls = 0
+  const body = new ReadableStream({
+    pull(controller) {
+      if (produced >= 33) {
+        controller.close()
+        return
+      }
+      produced += 1
+      controller.enqueue(chunk.slice())
+    },
+  })
+  const fetchAuto = autoFetchFor({
+    getBridge: () => {
+      bridgeCalls += 1
+      return { fetch: async () => new Response('acp', { status: 200 }) }
+    },
+    directFetch: async (_url, init) => {
+      const buffered = await new Response(init.body).arrayBuffer()
+      return new Response(String(buffered.byteLength), { status: 200 })
+    },
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body })
+  assert.equal(response.headers.get('x-magpie-engine'), 'direct')
+  assert.equal(Number(await response.text()), 33 * 1024 * 1024)
+  assert.equal(bridgeCalls, 0)
+})
+
+test('classifyAcpError tells a dead key from a spent pool and a missing CLI', () => {
+  const { classifyAcpError } = _internal
+  const withCode = (code, status, message) => Object.assign(new Error(message ?? code), { code, status })
+
+  // 402 / quota wording: the pool is spent, cool ACP down and fall back.
+  assert.equal(classifyAcpError(withCode('AUTH_OR_QUOTA', 402, 'payment required')), 'quota')
+  assert.equal(classifyAcpError(withCode('SOMETHING', undefined, 'insufficient credits')), 'quota')
+  // 401 / invalid key: never cooled down, the key has to be re-verified.
+  assert.equal(classifyAcpError(withCode('AUTH_INVALID', 401, 'invalid api key')), 'auth')
+  assert.equal(classifyAcpError(withCode('AUTH', undefined, 'Unauthorized')), 'auth')
+  // A CLI that is not there is an environment problem, not a quota one.
+  assert.equal(classifyAcpError(withCode('CLI_NOT_FOUND', 500, 'vibe-acp not found')), 'unavailable')
+  assert.equal(classifyAcpError(withCode('ENOENT')), 'unavailable')
+  assert.equal(classifyAcpError(withCode('ACP_UNAVAILABLE')), 'unavailable')
+  // Anything else stays an error for the caller instead of being retried.
+  assert.equal(classifyAcpError(withCode('BAD_REQUEST', 400, 'nope')), 'other')
 })

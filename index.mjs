@@ -31,15 +31,23 @@ import {
   consoleApiOf,
   identifyKey,
   isStreamBody,
+  isApiSurfaceModel,
   loadModels,
   markFallback,
   sanitizeHeaders,
 } from './src/core.mjs'
 import { mistralBody } from './src/thinking.mjs'
-import { fetchBilling, usageFromBilling } from './src/billing.mjs'
+import {
+  fetchBilling,
+  hasRemainingQuota,
+  isPoolExhausted,
+  poolForKeyType,
+  selectAutoCountingPool,
+  usageFromBilling,
+} from './src/billing.mjs'
 import { createTransport } from './src/transport.mjs'
 import { createAcpBridge } from './src/acp/runtime.mjs'
-import { resolveVibeAcp } from './src/acp/config.mjs'
+import { isVibeAcpAvailable, resolveVibeAcp } from './src/acp/config.mjs'
 import { resolveProxy } from './src/proxy.mjs'
 
 const POLL_EVERY_MS = 3_000
@@ -49,9 +57,26 @@ const EXCHANGE_MAX_ATTEMPTS = 6
 const SIGN_IN_TTL_MS = 10 * 60 * 1_000
 const KEY_TYPE_TTL_MS = 10 * 60 * 1_000
 const WORKSPACE_NOT_ELIGIBLE_CODE = 9004
+// auto mode: how long a 402 keeps us off vibe-acp before retrying it, how long
+// a single 402 may pin us there at most, and how fresh a billing snapshot has
+// to be before it is allowed to route a request on its own.
+const ACP_FALLBACK_COOLDOWN_MS = 5 * 60 * 1_000
+const ACP_MAX_COOLDOWN_MS = 6 * 60 * 60 * 1_000
+const ACP_POOL_STATE_TTL_MS = 5 * 60 * 1_000
+const ACP_PROBE_TTL_MS = 60 * 1_000
+const ACP_QUOTA_PROBE_GAP_MS = 60 * 1_000
+// A chat body above this size is handed to the engine as-is: buffering it would
+// cost more memory than the routing decision is worth, and a one-shot stream
+// that big cannot be replayed on the other engine anyway.
+const MAX_MATERIALIZE_BYTES = 32 * 1024 * 1024
+// The control plane (sign-in, poll, exchange, whoami) expects the CLI's own
+// user agent. Chat requests never carry one. options.signInUserAgent and
+// options.userAgent win over this default.
+const DEFAULT_SIGN_IN_UA = 'mistral-client-python/Mistral-Vibe/3.1.5'
 // The side-by-side direct entry keeps its documented name; any further direct
 // entry appends its provider id so two ids never render the same label.
 const API_PROVIDER = `${PROVIDER}-api`
+const CHAT_PATH = /\/chat\/completions(?:\?|$)/i
 
 const keyOf = (auth) => auth?.key || auth?.access || ''
 
@@ -115,7 +140,11 @@ async function readErrorInfo(response) {
 
 function signInHeaders(ctx, extra = {}) {
   const headers = { accept: 'application/json', ...extra }
-  if (ctx.userAgent) headers['user-agent'] = ctx.userAgent
+  // Only the control plane gets an identity: the CLI's own user agent by
+  // default, always overridable through options.signInUserAgent / userAgent.
+  // Chat requests stay untouched (no fingerprint is invented for them).
+  const agent = ctx.userAgent || DEFAULT_SIGN_IN_UA
+  if (agent) headers['user-agent'] = agent
   return headers
 }
 
@@ -279,55 +308,281 @@ function createPluginFetch({ key, options, transport }) {
   }
 }
 
+function resolveEngine(value) {
+  const normalized = String(value ?? '').trim().toLowerCase()
+  if (normalized === 'acp') return 'acp'
+  if (normalized === 'direct') return 'direct'
+  return 'auto'
+}
+
+/** The `model` field of a chat body, or '' when the body is not JSON. */
+function modelFromBody(body) {
+  let text = ''
+  if (typeof body === 'string') {
+    text = body
+  } else if (body instanceof Uint8Array) {
+    try {
+      text = new TextDecoder().decode(body)
+    } catch {
+      return ''
+    }
+  } else if (body instanceof ArrayBuffer) {
+    try {
+      text = new TextDecoder().decode(new Uint8Array(body))
+    } catch {
+      return ''
+    }
+  }
+  if (!text) return ''
+  try {
+    const parsed = JSON.parse(text)
+    return typeof parsed?.model === 'string' ? parsed.model : ''
+  } catch {
+    return ''
+  }
+}
+
+function jsonErrorResponse(error, overrideStatus) {
+  const status = overrideStatus ?? (Number(error?.status) >= 400 ? Number(error.status) : 500)
+  return new Response(JSON.stringify({
+    error: {
+      message: error?.message ?? String(error),
+      type: error?.code ?? 'provider_error',
+      code: error?.code ?? 'provider_error',
+    },
+  }), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  })
+}
+
+const NULL_BODY_STATUS = new Set([101, 204, 205, 304])
+
+/** Copy a response, adding which engine actually served it. */
+function tagEngine(response, engine) {
+  try {
+    if (!response || NULL_BODY_STATUS.has(response.status)) return response
+    const headers = new Headers(response.headers)
+    headers.set('x-magpie-engine', engine)
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    })
+  } catch {
+    return response
+  }
+}
+
+const ACP_UNAVAILABLE_CODES = new Set(['ACP_UNAVAILABLE', 'CLI_NOT_FOUND', 'ENOENT', 'EACCES'])
+const QUOTA_HINTS = /quota|insufficient|credit|billing|budget|exhaust|payment|402/i
+const AUTH_HINTS = /unauthori[sz]ed|invalid[_ ]?api[_ ]?key|forbidden|401/i
+
+/**
+ * Split the ACP layer's `AUTH_OR_QUOTA` into the two things it hides: a dead
+ * key (never cooled down, the bridge is dropped instead) and a spent allowance
+ * (cool down and let the direct engine take over).
+ */
+function classifyAcpError(error) {
+  const status = Number(error?.status)
+  const code = String(error?.code ?? '')
+  const message = String(error?.message ?? '')
+  if (status === 402 || code === 'QUOTA') return 'quota'
+  if (status === 401 || code === 'AUTH_INVALID') return 'auth'
+  if (ACP_UNAVAILABLE_CODES.has(code)) return 'unavailable'
+  if (QUOTA_HINTS.test(message)) return 'quota'
+  if (AUTH_HINTS.test(message)) return 'auth'
+  if (code === 'AUTH_OR_QUOTA') return 'quota'
+  return 'other'
+}
+
+/**
+ * Send one request to the ACP engine.
+ *
+ * No HTTP wrapping happens here: typed errors stay typed (499 abort, 402 quota,
+ * 500 CLI_NOT_FOUND) so the caller can decide whether to fall back. The bridge
+ * is resolved per call, never captured, so a bridge recycled by its idle TTL or
+ * by an LRU eviction cannot leave a dead `fetch` behind.
+ */
+async function sendViaAcp({ input, init = {}, getBridge, onFallback }) {
+  const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
+  const url = request ? request.url : String(input)
+  const method = init.method ?? request?.method ?? 'POST'
+  let body = init.body
+  if (body === undefined && request && method !== 'GET' && method !== 'HEAD') {
+    body = await request.clone().arrayBuffer()
+  }
+  const sendInit = {
+    ...init,
+    method,
+    body,
+    headers: init.headers ?? request?.headers,
+    signal: init.signal ?? request?.signal,
+  }
+  if (!CHAT_PATH.test(url)) return onFallback(url, sendInit)
+  const bridge = await getBridge()
+  if (!bridge || typeof bridge.fetch !== 'function') {
+    const error = new Error('No live ACP bridge is available')
+    error.code = 'ACP_UNAVAILABLE'
+    throw error
+  }
+  return await bridge.fetch(url, sendInit)
+}
+
 function createAcpFetch({ bridge, getBridge, fallback }) {
   const resolveBridge = getBridge ?? (typeof bridge === 'function' ? bridge : () => bridge)
   return async function acpFetch(input, init = {}) {
     const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
+    // Read the caller's own signal up front: a caller-initiated abort must keep
+    // rejecting like the direct engine, never be flattened into a 499 JSON body
+    // (a bare AbortError from an internal controller still becomes JSON).
+    const activeSignal = init.signal ?? request?.signal
+    try {
+      return await sendViaAcp({ input, init, getBridge: resolveBridge, onFallback: fallback })
+    } catch (error) {
+      if (activeSignal?.aborted) throw error
+      return jsonErrorResponse(error)
+    }
+  }
+}
+
+/**
+ * `engine: "auto"`: try the official vibe-acp child ($300 Monthly Vibe), and
+ * fall back to the direct Platform API path ($30 credits) whenever ACP cannot
+ * take the request. The same buffered body is reused, so a fallback never
+ * replays a consumed stream.
+ */
+function createAutoFetch({
+  getBridge,
+  directFetch,
+  shouldUseDirect,
+  onQuotaExhausted,
+  onUnavailable,
+  onAuthInvalid,
+  onSuccess,
+  log,
+}) {
+  return async function autoFetch(input, init = {}) {
+    const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
     const url = request ? request.url : String(input)
     const method = init.method ?? request?.method ?? 'POST'
+    const headers = init.headers ?? request?.headers
+    const activeSignal = init.signal ?? request?.signal
+    // `reason` is only ever a log string: the request always leaves with the
+    // buffered `sendInit`, never with the reason itself.
+    const tagDirect = (reason) => {
+      if (reason) log?.('debug', `engine auto: ${reason}; using Platform API credits`)
+      return Promise.resolve(directFetch(url, sendInit)).then((response) => tagEngine(response, 'direct'))
+    }
+
     let body = init.body
+    let replayable = true
     if (body === undefined && request && method !== 'GET' && method !== 'HEAD') {
-      body = await request.clone().arrayBuffer()
-    }
-    if (!/\/chat\/completions(?:\?|$)/i.test(url)) {
-      return fallback(url, {
-        ...init,
-        method,
-        body,
-        headers: init.headers ?? request?.headers,
-        signal: init.signal ?? request?.signal,
-      })
-    }
-    try {
-      const activeBridge = await resolveBridge()
-      if (!activeBridge || typeof activeBridge.fetch !== 'function') {
-        throw new Error('No live ACP bridge is available')
+      const declared = Number(request.headers.get('content-length'))
+      if (Number.isFinite(declared) && declared > MAX_MATERIALIZE_BYTES) {
+        replayable = false
+        body = request.body ?? undefined
+      } else {
+        body = await request.clone().arrayBuffer()
+        if (body.byteLength > MAX_MATERIALIZE_BYTES) {
+          replayable = false
+          body = request.body ?? undefined
+        }
       }
-      return await activeBridge.fetch(url, {
-        ...init,
-        method,
-        body,
-        headers: init.headers ?? request?.headers,
-        signal: init.signal ?? request?.signal,
-      })
-    } catch (error) {
-      // A caller-initiated abort must keep rejecting like the direct engine,
-      // not be flattened into a 499 JSON body. Only the caller's own signal
-      // qualifies (never a bare AbortError from an internal controller).
-      const activeSignal = init.signal ?? request?.signal
-      if (activeSignal?.aborted) throw error
-      const status = Number(error?.status) >= 400 ? Number(error.status) : 500
-      return new Response(JSON.stringify({
-        error: {
-          message: error?.message ?? String(error),
-          type: error?.code ?? 'provider_error',
-          code: error?.code ?? 'provider_error',
-        },
-      }), {
-        status,
-        headers: { 'content-type': 'application/json; charset=utf-8' },
-      })
+    } else if (body && typeof body === 'object' && typeof body.getReader === 'function') {
+      // A stream with no trustworthy length: tee it so the branch we do not
+      // read stays available for a fallback.
+      const [buffered, spare] = body.tee()
+      const reader = buffered.getReader()
+      const chunks = []
+      let total = 0
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        total += value.byteLength
+        if (total > MAX_MATERIALIZE_BYTES) break
+        chunks.push(value)
+      }
+      if (total > MAX_MATERIALIZE_BYTES) {
+        replayable = false
+        await reader.cancel().catch(() => {})
+        body = spare
+      } else {
+        const merged = new Uint8Array(total)
+        let offset = 0
+        for (const chunk of chunks) {
+          merged.set(chunk, offset)
+          offset += chunk.byteLength
+        }
+        body = merged
+        Promise.resolve(spare.cancel?.()).catch(() => {})
+      }
     }
+
+    const sendInit = { ...init, method, headers, signal: activeSignal, body }
+    if (
+      body &&
+      typeof body === 'object' &&
+      typeof body.getReader === 'function' &&
+      sendInit.duplex === undefined
+    ) {
+      sendInit.duplex = 'half'
+    }
+
+    // Anything that is not a chat completion (model lists, probes) belongs to
+    // the direct engine: it still leaves with the buffered body above.
+    if (!CHAT_PATH.test(url)) {
+      return Promise.resolve(directFetch(url, sendInit)).then((response) => tagEngine(response, 'direct'))
+    }
+
+    if (!replayable) {
+      // Too big to buffer: only the direct engine can stream it through, and it
+      // must not be re-sent anywhere else afterwards.
+      return tagDirect('request body above the buffering limit')
+    }
+
+    const model = modelFromBody(body)
+    const directReason = shouldUseDirect?.({ model }) || ''
+    if (directReason) return tagDirect(directReason)
+
+    const directAfterAcp = (detail) => {
+      log?.('warn', `engine auto: vibe-acp cannot serve this request (${detail}); using Platform API credits`)
+      return tagDirect()
+    }
+
+    let response
+    try {
+      const bridge = await getBridge()
+      if (!bridge || typeof bridge.fetch !== 'function') {
+        const error = new Error('No live ACP bridge is available')
+        error.code = 'ACP_UNAVAILABLE'
+        throw error
+      }
+      response = await bridge.fetch(url, sendInit)
+    } catch (error) {
+      if (activeSignal?.aborted) throw error
+      const kind = classifyAcpError(error)
+      if (kind === 'unavailable') {
+        onUnavailable?.(error)
+        return directAfterAcp(String(error?.code ?? error?.message ?? error))
+      }
+      if (kind === 'quota') {
+        onQuotaExhausted?.(error)
+        return directAfterAcp(String(error?.message ?? error))
+      }
+      if (kind === 'auth') {
+        onAuthInvalid?.(error)
+      }
+      return jsonErrorResponse(error)
+    }
+
+    if (response?.status === 402) {
+      await response.body?.cancel?.().catch?.(() => {})
+      onQuotaExhausted?.({ status: 402, code: 'QUOTA', message: 'ACP answered 402' })
+      return directAfterAcp('402 from the Vibe pool')
+    }
+    onSuccess?.()
+    return tagEngine(response, 'acp')
   }
 }
 
@@ -336,7 +591,7 @@ function createAcpFetch({ bridge, getBridge, fallback }) {
 export async function server(input = {}, options = {}) {
   const baseUrl = baseUrlOf(options)
   const consoleBase = options.consoleBase ?? DEFAULT_CONSOLE_BASE
-  const engine = options.engine === 'acp' ? 'acp' : 'direct'
+  const engine = resolveEngine(options.engine)
   // Two entries of this plugin can be loaded side by side (one ACP, one
   // direct) as long as each names its own provider id. The id is what the
   // host keys authentication, config and the provider registry by.
@@ -394,10 +649,14 @@ export async function server(input = {}, options = {}) {
   // sign-in flow too. A test-supplied fetch is the transport's impl.
   const httpFetch = (url, init) => transport.fetch(url, init)
 
+  // The control plane (sign-in, poll, exchange, whoami) speaks as the CLI. A
+  // user-configured agent always wins; chat requests never get one at all.
+  const signInAgent = String(options.signInUserAgent ?? options.userAgent ?? DEFAULT_SIGN_IN_UA)
+
   const signInCtx = {
     fetch: httpFetch,
     consoleApi: consoleApiOf({ consoleBase }),
-    userAgent: options.userAgent,
+    userAgent: signInAgent,
     pollEveryMs:
       Number.isFinite(Number(options.pollEveryMs)) && Number(options.pollEveryMs) > 0
         ? Number(options.pollEveryMs)
@@ -412,7 +671,7 @@ export async function server(input = {}, options = {}) {
     const value = await identifyKey(key, {
       consoleBase,
       fetch: httpFetch,
-      userAgent: options.userAgent,
+      userAgent: signInAgent,
       timeoutMs: options.whoamiTimeoutMs,
       signal,
     })
@@ -440,6 +699,66 @@ export async function server(input = {}, options = {}) {
     includeApiSurface: readBoolOption('include_api_surface', options.includeApiSurface),
     modelsTimeoutMs: options.modelsTimeoutMs,
   })
+
+  // ---- engine auto: which pool is being spent, and when to stop trying ----
+  const acpFallbackCooldownMs =
+    Number.isFinite(Number(options.acpFallbackCooldownMs)) && Number(options.acpFallbackCooldownMs) >= 0
+      ? Number(options.acpFallbackCooldownMs)
+      : ACP_FALLBACK_COOLDOWN_MS
+  const acpQuotaBlockedUntil = new Map()
+  const poolStates = new Map()
+  const quotaProbes = new Map()
+  let acpUnavailableUntil = 0
+  let acpBinaryProbe = null
+  const setBounded = (map, mapKey, mapValue) => {
+    if (map.has(mapKey)) map.delete(mapKey)
+    map.set(mapKey, mapValue)
+    while (map.size > 32) map.delete(map.keys().next().value)
+  }
+  const isAcpUsableNow = () => {
+    const now = Date.now()
+    if (now < acpUnavailableUntil) return false
+    if (typeof options.vibeAcpAvailable === 'function') return Boolean(options.vibeAcpAvailable())
+    if (typeof options.vibeAcpAvailable === 'boolean') return options.vibeAcpAvailable
+    if (acpBinaryProbe && acpBinaryProbe.until > now) return acpBinaryProbe.value
+    let value = false
+    try {
+      value = isVibeAcpAvailable(options.vibeAcpPath)
+    } catch {
+      value = false
+    }
+    acpBinaryProbe = { value, until: now + ACP_PROBE_TTL_MS }
+    return value
+  }
+  // A 402 buys five minutes off vibe-acp right away, and a background billing
+  // read may extend that — never past the pool's own reset, never past six
+  // hours, so a stale answer can never lock ACP out for a whole month.
+  const probeQuotaInBackground = (key) => {
+    const now = Date.now()
+    if (now - (quotaProbes.get(key) ?? 0) < ACP_QUOTA_PROBE_GAP_MS) return
+    setBounded(quotaProbes, key, now)
+    Promise.resolve()
+      .then(() => fetchBilling(key, {
+        baseUrl,
+        fetch: httpFetch,
+        userAgent: options.userAgent,
+        timeoutMs: options.billingTimeoutMs,
+      }))
+      .then((billing) => {
+        const vibe = billing?.budget?.vibe_budget
+        const payg = billing?.subscription?.vibe_payg_enabled === true || vibe?.payg_enabled === true
+        if (!vibe || !isPoolExhausted(vibe, payg)) {
+          // The allowance is back (reset, top-up or PAYG): retry ACP now.
+          acpQuotaBlockedUntil.delete(key)
+          return
+        }
+        const resetAt = Date.parse(vibe.reset_at)
+        const cap = Date.now() + ACP_MAX_COOLDOWN_MS
+        const until = Number.isFinite(resetAt) ? Math.min(resetAt, cap) : cap
+        setBounded(acpQuotaBlockedUntil, key, Math.max(until, Date.now() + acpFallbackCooldownMs))
+      })
+      .catch(() => {})
+  }
 
   const acpBridges = new Map()
   const maxBridges = Number(options.maxBridges) > 0 ? Number(options.maxBridges) : 4
@@ -543,6 +862,9 @@ export async function server(input = {}, options = {}) {
     child.once('exit', (code) => done(code === 0))
   })
 
+  // auto only: the escape hatch for users who never want the $30 pool touched.
+  const disableAcpFallback = () => readBoolOption('disable_acp_fallback', options.disableAcpFallback)
+
   const authOptions = [
     {
       key: 'include_api_surface',
@@ -554,7 +876,7 @@ export async function server(input = {}, options = {}) {
       filtersModels: true,
     },
   ]
-  if (engine === 'acp') {
+  if (engine !== 'direct') {
     authOptions.push({
       key: 'acp_debug',
       label: 'Log ACP subprocess stderr',
@@ -564,7 +886,17 @@ export async function server(input = {}, options = {}) {
       default: options.debug === true,
     })
   }
-  const authCli = engine === 'acp'
+  if (engine === 'auto') {
+    authOptions.push({
+      key: 'disable_acp_fallback',
+      label: 'Never fall back to the API pool',
+      labels: { zh: '禁止回落到 API 额度（只用 $300 Vibe）' },
+      description: 'Keep every request on vibe-acp. When it cannot run, the request fails instead of spending $30 Platform API credits.',
+      descriptions: { zh: '所有请求只走 vibe-acp；不可用时直接报错，绝不消耗 $30 API 额度。' },
+      default: options.disableAcpFallback === true,
+    })
+  }
+  const authCli = engine !== 'direct'
     ? {
         name: 'vibe-acp',
         manual: 'Install Mistral Vibe CLI: uv tool install --python 3.14 mistral-vibe (or set options.vibeAcpPath)',
@@ -614,6 +946,10 @@ export async function server(input = {}, options = {}) {
           })
           const ok = await probeCliInstalled()
           if (!ok) throw new Error('vibe-acp still not detected after install; see the manual instructions')
+          // A CLI that just landed must be usable immediately: drop both the
+          // "not available" cooldown and the cached probe answer.
+          acpUnavailableUntil = 0
+          acpBinaryProbe = null
         },
       }
     : undefined
@@ -628,11 +964,15 @@ export async function server(input = {}, options = {}) {
           options.providerName
           || (engine === 'acp'
             ? (providerId === PROVIDER ? 'Mistral Vibe (ACP · $300)' : `Mistral Vibe (ACP · ${providerId})`)
-            : providerId === PROVIDER
-              ? 'Mistral Vibe'
-              : providerId === API_PROVIDER
-                ? 'Mistral Vibe (API)'
-                : `Mistral Vibe (API · ${providerId})`),
+            : engine === 'direct'
+              ? providerId === PROVIDER
+                ? 'Mistral Vibe'
+                : providerId === API_PROVIDER
+                  ? 'Mistral Vibe (API)'
+                  : `Mistral Vibe (API · ${providerId})`
+              : providerId === PROVIDER
+                ? 'Mistral Vibe (Auto)'
+                : `Mistral Vibe (Auto · ${providerId})`),
         npm: '@ai-sdk/openai-compatible',
         api: baseUrl,
         models: was.models ?? cloneStaticModels(),
@@ -791,7 +1131,20 @@ export async function server(input = {}, options = {}) {
             timeoutMs: options.billingTimeoutMs,
             signal,
           })
-          const usage = usageFromBilling(billing, info)
+          const vibe = billing?.budget?.vibe_budget
+          const payg = billing?.subscription?.vibe_payg_enabled === true || vibe?.payg_enabled === true
+          const vibeExhausted = isPoolExhausted(vibe, payg)
+          const apiHasQuota = hasRemainingQuota(billing?.budget?.api_budget)
+          setBounded(poolStates, key, { vibeExhausted, apiHasQuota, updatedAt: Date.now() })
+          if (vibe && !vibeExhausted) acpQuotaBlockedUntil.delete(key)
+          const counting = engine === 'auto'
+            // With the fallback switched off the card has to keep leading with
+            // the Vibe pool, even while vibe-acp is temporarily unavailable.
+            ? selectAutoCountingPool(billing, info, {
+                acpAvailable: disableAcpFallback() ? true : isAcpUsableNow(),
+              })
+            : poolForKeyType(info.keyType)
+          const usage = usageFromBilling(billing, info, { counting })
           if (usage.signIn === 'expired') {
             // whoami may still be cached; a billing 401 means the key is dead.
             keyTypes.delete(key)
@@ -808,12 +1161,63 @@ export async function server(input = {}, options = {}) {
         const auth = await getAuth()
         const key = keyOf(auth)
         if (!key) return {}
+        // One signed transport for both engines: a fallback reuses the body that
+        // was already read for the ACP attempt instead of replaying a stream.
+        const directFetch = createPluginFetch({ key, options, transport })
         if (engine === 'acp') {
-          const directFetch = createPluginFetch({ key, options, transport })
           return {
             baseURL: baseUrl,
             apiKey: key,
             fetch: createAcpFetch({ getBridge: () => acpFor(key), fallback: directFetch }),
+          }
+        }
+        if (engine === 'auto') {
+          // Warm the key type without blocking: an API key should never pay for
+          // a vibe-acp child just to discover it belongs on the API pool.
+          Promise.resolve()
+            .then(() => keyInfoOf(key))
+            .catch(() => {})
+          const skipFor = ({ model }) => {
+            // Fallback switched off: ACP or nothing, even when unusable.
+            if (disableAcpFallback()) return ''
+            if (isApiSurfaceModel(model)) return 'api-surface-model'
+            if (keyTypes.get(key)?.value?.keyType === 'api') return 'api-key'
+            if (!isAcpUsableNow()) return 'acp-unavailable'
+            const now = Date.now()
+            if (now < (acpQuotaBlockedUntil.get(key) ?? 0)) return 'acp-quota-cooldown'
+            const state = poolStates.get(key)
+            if (state && now - state.updatedAt < ACP_POOL_STATE_TTL_MS && state.vibeExhausted && state.apiHasQuota) {
+              return 'vibe-pool-exhausted'
+            }
+            return ''
+          }
+          return {
+            baseURL: baseUrl,
+            apiKey: key,
+            fetch: createAutoFetch({
+              getBridge: () => acpFor(key),
+              directFetch,
+              shouldUseDirect: skipFor,
+              onQuotaExhausted: () => {
+                if (acpFallbackCooldownMs > 0) {
+                  setBounded(acpQuotaBlockedUntil, key, Date.now() + acpFallbackCooldownMs)
+                }
+                probeQuotaInBackground(key)
+              },
+              onUnavailable: () => {
+                acpUnavailableUntil = Math.max(acpUnavailableUntil, Date.now() + ACP_PROBE_TTL_MS)
+                acpBinaryProbe = null
+                // A bridge that cannot reach its CLI holds an open loopback
+                // server for nothing: drop it so the next call starts clean.
+                evictBridge(key)
+              },
+              onAuthInvalid: () => {
+                keyTypes.delete(key)
+                evictBridge(key)
+              },
+              onSuccess: () => acpQuotaBlockedUntil.delete(key),
+              log,
+            }),
           }
         }
         return {
@@ -821,7 +1225,7 @@ export async function server(input = {}, options = {}) {
           apiKey: key,
           // the fetch below re-signs each request, so a rotated key or a
           // header the SDK added can never win over the account's own
-          fetch: createPluginFetch({ key, options, transport }),
+          fetch: directFetch,
         }
       },
     },
@@ -834,6 +1238,21 @@ export async function server(input = {}, options = {}) {
         const info = await keyInfoOf(key, signal)
         return loadModels({ key, keyType: info.keyType, signal, options: modelOptions() })
       },
+    },
+
+    /**
+     * Shut this entry down: stop the idle-bridge sweep and dispose every
+     * vibe-acp child it owns. The host does not call this today, but an
+     * embedder or a test harness must be able to leave neither a child
+     * process nor a temp directory behind.
+     */
+    async close() {
+      stopBridgeTimer()
+      const bridges = [...acpBridges.values()]
+      acpBridges.clear()
+      await Promise.all(bridges.map((bridge) => Promise.resolve()
+        .then(() => bridge.dispose?.())
+        .catch(() => {})))
     },
 
     async 'chat.headers'(chatInput, output) {
@@ -856,5 +1275,10 @@ export const _internal = {
   rateLimitWaitMs,
   keyOf,
   createAcpFetch,
+  createAutoFetch,
+  classifyAcpError,
+  resolveEngine,
+  modelFromBody,
+  jsonErrorResponse,
   STATIC_VIBE_MODELS,
 }
