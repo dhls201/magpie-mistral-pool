@@ -7,7 +7,7 @@
 
 import { spawn } from 'node:child_process'
 import { createAcpBridge } from './runtime.mjs'
-import { resolveVibeAcp } from './config.mjs'
+import { cmdShimArgv, resolveVibeAcp } from './config.mjs'
 
 const isBridgeBusy = (bridge) => (
   typeof bridge.isBusy === 'function'
@@ -120,8 +120,12 @@ export function probeCliInstalled({ vibeAcpPath, vibeAcpArgs } = {}) {
     const baseArgs = Array.isArray(vibeAcpArgs) ? vibeAcpArgs.map(String) : []
     let child
     try {
-      const isCmdShim = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)
-      child = spawn(binary, [...baseArgs, '--version'], { windowsHide: true, shell: isCmdShim, stdio: 'ignore' })
+      const launch = cmdShimArgv(binary, [...baseArgs, '--version'])
+      child = spawn(launch.file, launch.argv, {
+        windowsHide: true,
+        windowsVerbatimArguments: launch.windowsVerbatimArguments,
+        stdio: 'ignore',
+      })
     } catch {
       resolve(false)
       return

@@ -226,6 +226,7 @@ export class Conversation {
 export function mapError(error) {
   if (error instanceof AcpError) return error
   if (error?.code === 'REPLAY_OVERFLOW') return new AcpError(error.message, 'REPLAY_OVERFLOW', 413)
+  if (error?.code === 'IMAGE_BUDGET_EXCEEDED') return new AcpError(error.message, 'IMAGE_BUDGET_EXCEEDED', 413)
   if (error?.code === 'CLI_NOT_FOUND') return new AcpError(String(error.message ?? error), 'CLI_NOT_FOUND', 500)
   if (
     error?.code === 'ENOENT'

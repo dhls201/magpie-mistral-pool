@@ -11,6 +11,26 @@ const EMPTY_INPUT = 'Continue the task from the latest tool results above.'
 // "auto" that refusal was mistaken for a spent pool and billed the API credits.
 export const DEFAULT_MAX_REPLAY_BYTES = 4 * 1024 * 1024
 
+// Inline base64 images ride in the same JSON-RPC frame as the text, so they
+// need their own ceiling. 20 images and 8 MiB of base64 keep the whole prompt
+// at 12 MiB + 64 KiB: enough for a normal multi-screenshot turn, small enough
+// that the child parses it comfortably.
+export const DEFAULT_MAX_IMAGES = 20
+export const DEFAULT_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+/**
+ * A positive byte or count budget, or the fallback. A naive numeric read would
+ * turn a limit off by accident: Number('') and Number(null) are both 0.
+ * Infinity is the only accepted way to ask for no limit.
+ */
+export function positiveBudget(value, fallback) {
+  if (value === Infinity || value === 'Infinity') return Infinity
+  if (typeof value !== 'number' && typeof value !== 'string') return fallback
+  const number = typeof value === 'number' ? value : Number(value.trim())
+  if (!Number.isFinite(number) || number <= 0) return fallback
+  return number
+}
+
 export function decodeBody(body) {
   if (body === undefined || body === null) return ''
   if (typeof body === 'string') return body
@@ -257,8 +277,48 @@ function replayOverflowError(part, budget) {
   return error
 }
 
-export function toPromptBlocks(messages, { supportsImages = true, maxBytes = DEFAULT_MAX_REPLAY_BYTES } = {}) {
+// Dropping images silently would leave the model answering a different
+// question than the client asked. Refuse with a 413 so the gateway can strip
+// history images and retry, and keep the failure local: a plugin-side budget
+// must never look like a spent allowance to the router.
+function imageBudgetError(message) {
+  const error = new Error(message)
+  error.code = 'IMAGE_BUDGET_EXCEEDED'
+  error.status = 413
+  return error
+}
+
+export function checkImageBudget(images, {
+  maxImages = DEFAULT_MAX_IMAGES,
+  maxImageBytes = DEFAULT_MAX_IMAGE_BYTES,
+  textBytes = 0,
+  maxTotalBytes = DEFAULT_MAX_REPLAY_BYTES + maxImageBytes + 64 * 1024,
+} = {}) {
+  if (!Array.isArray(images) || images.length === 0) return 0
+  if (images.length > maxImages) {
+    throw imageBudgetError(`The request carries ${images.length} inline images, above the ${maxImages}-image budget; refusing to send a partially stripped prompt`)
+  }
+  let imageBytes = 0
+  for (const image of images) imageBytes += Buffer.byteLength(String(image?.data ?? ''), 'utf8')
+  if (imageBytes > maxImageBytes) {
+    throw imageBudgetError(`The request carries ${imageBytes} bytes of inline images, above the ${maxImageBytes}-byte image budget; refusing to send a partially stripped prompt`)
+  }
+  const total = textBytes + imageBytes
+  if (total > maxTotalBytes) {
+    throw imageBudgetError(`The request carries ${total} bytes (${textBytes} text + ${imageBytes} images), above the ${maxTotalBytes}-byte prompt budget; refusing to send a partially stripped prompt`)
+  }
+  return imageBytes
+}
+
+export function toPromptBlocks(messages, {
+  supportsImages = true,
+  maxBytes = DEFAULT_MAX_REPLAY_BYTES,
+  maxImages = DEFAULT_MAX_IMAGES,
+  maxImageBytes = DEFAULT_MAX_IMAGE_BYTES,
+  maxTotalBytes = maxBytes + maxImageBytes + 64 * 1024,
+} = {}) {
   const blocks = []
+  const images = []
   let used = 0
   for (const message of messages) {
     const rendered = renderMessage(message)
@@ -270,11 +330,13 @@ export function toPromptBlocks(messages, { supportsImages = true, maxBytes = DEF
     }
     if (supportsImages && message?.role === 'user') {
       for (const image of imageParts(message.content)) {
+        images.push(image)
         blocks.push(image)
       }
     }
   }
   if (blocks.length === 0) blocks.push({ type: 'text', text: `<user>\n${EMPTY_INPUT}\n</user>` })
+  checkImageBudget(images, { maxImages, maxImageBytes, textBytes: used, maxTotalBytes })
   return blocks
 }
 

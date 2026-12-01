@@ -1047,6 +1047,31 @@ test('createAutoFetch keeps a rate limit on ACP even when the text mentions quot
   assert.equal(directCalls, 0)
 })
 
+test('createAutoFetch hands an image budget overflow back instead of billing the API pool', async () => {
+  let cooled = 0
+  let directCalls = 0
+  const fetchAuto = autoFetchFor({
+    getBridge: () => ({
+      fetch: async () => {
+        throw Object.assign(
+          new Error('The request carries 24 inline images, above the 20-image budget; refusing to send a partially stripped prompt'),
+          { code: 'IMAGE_BUDGET_EXCEEDED', status: 413 },
+        )
+      },
+    }),
+    directFetch: async () => {
+      directCalls += 1
+      return new Response('direct', { status: 200 })
+    },
+    onQuotaExhausted: () => { cooled += 1 },
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(response.status, 413)
+  assert.equal((await response.json()).error.code, 'IMAGE_BUDGET_EXCEEDED')
+  assert.equal(cooled, 0)
+  assert.equal(directCalls, 0)
+})
+
 test('createAutoFetch rethrows a caller abort but keeps an internal abort as JSON', async () => {
   const aborted = Object.assign(new Error('aborted'), { code: 'ABORTED', status: 499 })
   const fetchAuto = autoFetchFor({
@@ -1243,6 +1268,10 @@ test('classifyAcpError tells a dead key from a spent pool and a missing CLI', ()
     'other',
   )
   assert.equal(classifyAcpError(withCode('RATE_LIMIT', 429, 'quota of 60 requests per minute exceeded')), 'other')
+  assert.equal(
+    classifyAcpError(withCode('IMAGE_BUDGET_EXCEEDED', 413, 'The request carries 24 inline images, above the 20-image budget; refusing to send a partially stripped prompt')),
+    'other',
+  )
   assert.equal(classifyAcpError(withCode('CONTEXT_WINDOW', 400, 'billing window is full')), 'other')
   assert.equal(classifyAcpError(withCode('REFUSAL', 400, 'payment policy')), 'other')
   // A CLI that is not there is an environment problem, not a quota one.

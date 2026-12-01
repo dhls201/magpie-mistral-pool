@@ -235,7 +235,15 @@ const ENV_KEYS = [
   'LOCALAPPDATA',
 ]
 
-export function buildChildEnv({ vibeHome, apiKey, proxyUrl, noProxy, base = process.env, probe }) {
+export function buildChildEnv({
+  vibeHome,
+  apiKey,
+  proxyUrl,
+  noProxy,
+  resolved,
+  base = process.env,
+  probe,
+}) {
   const keep = new Set(ENV_KEYS.map((key) => key.toUpperCase()))
   const env = {}
   for (const [key, value] of Object.entries(base)) {
@@ -246,20 +254,22 @@ export function buildChildEnv({ vibeHome, apiKey, proxyUrl, noProxy, base = proc
   // The child has to leave through the same door as the plugin: the option
   // wins, "none" disables the proxy, and an unset option follows the
   // environment or the Windows settings before it falls back to direct.
-  // the tests inject probe so the child env never reads the real registry
-  const resolved = resolveProxy(proxyUrl, { noProxy, env: base, probe })
+  // the tests inject probe so the child env never reads the real registry.
+  // A caller that already resolved the proxy hands the answer over instead of
+  // asking again: the child has to leave through the very same door.
+  const answer = resolved ?? resolveProxy(proxyUrl, { noProxy, env: base, probe })
   for (const key of [...PROXY_VARS, 'NO_PROXY', 'no_proxy']) delete env[key]
-  if (resolved.proxy) {
-    env.HTTP_PROXY = resolved.proxy
-    env.HTTPS_PROXY = resolved.proxy
-    env.ALL_PROXY = resolved.proxy
+  if (answer.proxy) {
+    env.HTTP_PROXY = answer.proxy
+    env.HTTPS_PROXY = answer.proxy
+    env.ALL_PROXY = answer.proxy
   }
   // resolveProxy already folds the environment NO_PROXY/no_proxy into
   // `bypass` (or honours an explicit noProxy verbatim), so mirror the
   // plugin's own bypass rules instead of re-adding stale host variables.
   env.NO_PROXY = [
     ...new Set([
-      ...resolved.bypass,
+      ...(answer.bypass ?? []),
       ...parseNoProxy(LOOPBACK_NO_PROXY),
     ]),
   ].join(',')
@@ -424,6 +434,39 @@ export function isVibeAcpAvailable(explicit, opts = {}) {
   const platform = options.platform ?? process.platform
   const env = options.env ?? process.env
   return Boolean(lookup(resolved, { env, platform }))
+}
+
+/** Does this path need cmd.exe to run? (npm/pip/uv shims on Windows) */
+export function isCmdShim(binary, platform = process.platform) {
+  return platform === 'win32' && /\.(cmd|bat)$/i.test(String(binary ?? ''))
+}
+
+function quoteCommandLine(parts) {
+  // /s strips exactly one outer pair of quotes, so the whole command line
+  // carries its own pair and a path with spaces survives intact.
+  const quoted = parts
+    .map((part) => (/[\s"]/.test(part) ? `"${part.replace(/"/g, '""')}"` : part))
+    .join(' ')
+  return `"${quoted}"`
+}
+
+/**
+ * The file and argv a spawn needs to run `binary`.
+ *
+ * A .cmd/.bat shim cannot be executed directly on Windows, and `shell: true`
+ * re-parses the arguments: a path with spaces splits, and Node 24 warns about
+ * the implicit shell. Hand cmd.exe a pre-quoted command line instead.
+ */
+export function cmdShimArgv(binary, args = [], { platform = process.platform, comspec } = {}) {
+  const parts = [String(binary), ...(args ?? []).map(String)]
+  if (!isCmdShim(binary, platform)) {
+    return { file: parts[0], argv: parts.slice(1), windowsVerbatimArguments: false }
+  }
+  return {
+    file: comspec || process.env.ComSpec || 'cmd.exe',
+    argv: ['/d', '/s', '/c', quoteCommandLine(parts)],
+    windowsVerbatimArguments: true,
+  }
 }
 
 export function killTree(child, { force = false } = {}) {

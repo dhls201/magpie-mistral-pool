@@ -308,6 +308,10 @@ export async function server(input = {}, options = {}) {
     resolveBridgeOptions: () => ({
       options: {
         ...options,
+        // Hand the child the answer this plugin already computed: a second
+        // resolveProxy() would re-probe the Windows registry and could pick a
+        // different door than the sockets.
+        resolvedProxy,
         proxyUrl: resolvedProxy.proxy ?? 'none',
         noProxy: resolvedProxy.bypass.join(','),
         isDebug: () => readBoolOption('acp_debug', options.debug),

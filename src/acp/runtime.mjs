@@ -12,6 +12,7 @@ import { JsonRpcPeer } from './jsonrpc.mjs'
 import { McpBridge } from './mcp.mjs'
 import {
   buildChildEnv,
+  cmdShimArgv,
   killTree,
   prepareVibeHome,
   pruneSessionsDir,
@@ -23,13 +24,17 @@ import {
 } from './config.mjs'
 import {
   DEFAULT_MAX_REPLAY_BYTES,
+  DEFAULT_MAX_IMAGE_BYTES,
+  DEFAULT_MAX_IMAGES,
   buildReplayText,
+  checkImageBudget,
   chunk,
   completion,
   decodeBody,
   digestMessage,
   historyPrefixIntact,
   parseChatBody,
+  positiveBudget,
   promptImages,
   sse,
   splitSystem,
@@ -78,9 +83,13 @@ export class AcpBridge {
     this.lastPrune = 0
     this.pruneInFlight = false
     this.warnedSampling = false
-    this.maxReplayBytes = Number(options.maxReplayBytes) > 0
-      ? Number(options.maxReplayBytes)
-      : DEFAULT_MAX_REPLAY_BYTES
+    this.maxReplayBytes = positiveBudget(options.maxReplayBytes, DEFAULT_MAX_REPLAY_BYTES)
+    this.maxImages = positiveBudget(options.maxImages, DEFAULT_MAX_IMAGES)
+    this.maxImageBytes = positiveBudget(options.maxImageBytes, DEFAULT_MAX_IMAGE_BYTES)
+    this.maxTotalBytes = positiveBudget(
+      options.maxTotalBytes,
+      this.maxReplayBytes + this.maxImageBytes + 64 * 1024,
+    )
     this.bridge = new McpBridge({
       listTools: (tenantKey) => this.#listTools(tenantKey),
       callTool: (request) => this.#callTool(request),
@@ -218,17 +227,31 @@ export class AcpBridge {
         conv.fingerprint = fingerprint
       }
 
-      const blocks = plan.rebuild || plan.softRebuild
-        ? [
-            {
-              type: 'text',
-              text: plan.softRebuild
-                ? `${SOFT_REPLAY_NOTE}\n\n${buildReplayText({ system: split.system, tools: request.tools, serverName: conv.serverName, history: plan.history, input: plan.input, maxBytes: this.maxReplayBytes })}`
-                : buildReplayText({ system: split.system, tools: request.tools, serverName: conv.serverName, history: plan.history, input: plan.input, maxBytes: this.maxReplayBytes }),
-            },
-            ...(spec.supportsImages ? promptImages(plan.input) : []),
-          ]
-        : toPromptBlocks(plan.input, { supportsImages: spec.supportsImages, maxBytes: this.maxReplayBytes })
+      let blocks
+      if (plan.rebuild || plan.softRebuild) {
+        const replayText = plan.softRebuild
+          ? `${SOFT_REPLAY_NOTE}\n\n${buildReplayText({ system: split.system, tools: request.tools, serverName: conv.serverName, history: plan.history, input: plan.input, maxBytes: this.maxReplayBytes })}`
+          : buildReplayText({ system: split.system, tools: request.tools, serverName: conv.serverName, history: plan.history, input: plan.input, maxBytes: this.maxReplayBytes })
+        const replayImages = spec.supportsImages ? promptImages(plan.input) : []
+        // Refuse an over-budget image set before it reaches the child: the
+        // gateway can strip history images and retry, but it cannot recover
+        // from images we dropped on the way in.
+        checkImageBudget(replayImages, {
+          maxImages: this.maxImages,
+          maxImageBytes: this.maxImageBytes,
+          textBytes: Buffer.byteLength(replayText, 'utf8'),
+          maxTotalBytes: this.maxTotalBytes,
+        })
+        blocks = [{ type: 'text', text: replayText }, ...replayImages]
+      } else {
+        blocks = toPromptBlocks(plan.input, {
+          supportsImages: spec.supportsImages,
+          maxBytes: this.maxReplayBytes,
+          maxImages: this.maxImages,
+          maxImageBytes: this.maxImageBytes,
+          maxTotalBytes: this.maxTotalBytes,
+        })
+      }
 
       conv.prevDigests = conv.knownDigests
       conv.knownDigests = split.messages.map(digestMessage)
@@ -414,17 +437,18 @@ export class AcpBridge {
         apiKey: this.apiKey,
         proxyUrl: this.options.proxyUrl,
         noProxy: this.options.noProxy,
+        resolved: this.options.resolvedProxy,
       })
 
       const args = Array.isArray(this.options.vibeAcpArgs) ? this.options.vibeAcpArgs.map(String) : []
-      const isCmdShim = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)
+      const launch = cmdShimArgv(binary, args)
       throwIfAborted(signal)
-      const child = spawn(binary, args, {
+      const child = spawn(launch.file, launch.argv, {
         cwd: workDir,
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
-        ...(isCmdShim ? { shell: true } : {}),
+        windowsVerbatimArguments: launch.windowsVerbatimArguments,
       })
       conv.child = child
 
@@ -520,6 +544,7 @@ export class AcpBridge {
       case 'MAX_SESSIONS':
       case 'BAD_REQUEST':
       case 'REPLAY_OVERFLOW':
+      case 'IMAGE_BUDGET_EXCEEDED':
         return false
       default:
         return true

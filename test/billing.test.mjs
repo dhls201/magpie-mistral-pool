@@ -176,3 +176,59 @@ test('usageFromBilling explains an inactive subscription with the API detail', (
   const bare = usageFromBilling({ subscription: null, budget: null, subscriptionStatus: 402, budgetStatus: 402 })
   assert.match(bare.error, /admin\.mistral\.ai\/subscription/)
 })
+
+test('usageFromBilling keeps the healthy half when one endpoint fails', () => {
+  const halfBudget = usageFromBilling(
+    {
+      subscription: null,
+      budget: {
+        vibe_budget: { usage_percentage: 3, initial_budget: 300, reset_at: RESET },
+        api_budget: { usage_percentage: 1, initial_budget: 30, reset_at: RESET },
+      },
+      subscriptionStatus: 401,
+      budgetStatus: 200,
+    },
+    { keyType: 'vibe' },
+  )
+  assert.equal(halfBudget.windows.length, 2)
+  assert.equal(halfBudget.signIn, undefined)
+  assert.match(halfBudget.error, /subscription read was rejected \(401\)/)
+
+  const halfSubscription = usageFromBilling(
+    {
+      subscription: { plan_name: 'Vibe Pro' },
+      budget: null,
+      subscriptionStatus: 200,
+      budgetStatus: 402,
+      budgetDetail: 'no active subscription',
+    },
+    { keyType: 'vibe' },
+  )
+  assert.equal(halfSubscription.plan, 'Vibe Pro')
+  assert.equal(halfSubscription.signIn, undefined)
+  assert.match(halfSubscription.error, /budget is inactive \(402\): no active subscription/)
+
+  const forbidden = usageFromBilling(
+    { subscription: { plan_name: 'Vibe Pro' }, budget: null, subscriptionStatus: 200, budgetStatus: 403 },
+    { keyType: 'vibe' },
+  )
+  assert.equal(forbidden.error, undefined)
+
+  const unreachable = usageFromBilling(
+    {
+      subscription: null,
+      budget: { vibe_budget: { usage_percentage: 3, initial_budget: 300 } },
+      subscriptionStatus: 0,
+      budgetStatus: 200,
+    },
+    { keyType: 'vibe' },
+  )
+  assert.equal(unreachable.signIn, undefined)
+  assert.match(unreachable.error, /subscription endpoint was unreachable/)
+
+  const serverError = usageFromBilling(
+    { subscription: { plan_name: 'Vibe Pro' }, budget: null, subscriptionStatus: 200, budgetStatus: 502 },
+    { keyType: 'vibe' },
+  )
+  assert.match(serverError.error, /budget read failed \(502\)/)
+})

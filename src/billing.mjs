@@ -195,6 +195,24 @@ export function usageFromBilling(billing, info = {}, options = {}) {
     } else if ((subStatus === 0 || subStatus >= 400) && (budStatus === 0 || budStatus >= 400)) {
       out.error = `Mistral billing read failed (subscription=${subStatus}, budget=${budStatus})`
     }
+  } else if (!billing?.subscription || !billing?.budget) {
+    // One endpoint answered and the other did not. Keep the half we have and
+    // name the failing half, but never claim the sign-in expired: the host
+    // clears its key cache and evicts a warm bridge on that signal, and a
+    // single flapping 401 must not kill a running task. A 403 on /budget is
+    // the documented "no permission" answer, not a fault.
+    const part = !billing?.subscription ? 'subscription' : 'budget'
+    const status = !billing?.subscription ? subStatus : budStatus
+    const detail = !billing?.subscription ? billing?.subscriptionDetail : billing?.budgetDetail
+    if (status === 401) {
+      out.error = `Mistral ${part} read was rejected (401); the other endpoint still answered`
+    } else if (status === 402) {
+      out.error = `Mistral ${part} is inactive (402)${detail ? `: ${detail}` : ''}`
+    } else if (status === 0) {
+      out.error = `Mistral ${part} endpoint was unreachable; the other one still answered`
+    } else if (typeof status === 'number' && status >= 400 && status !== 403) {
+      out.error = `Mistral ${part} read failed (${status})`
+    }
   }
   return out
 }

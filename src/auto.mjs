@@ -91,6 +91,7 @@ export const ACP_UNAVAILABLE_CODES = new Set(['ACP_UNAVAILABLE', 'CLI_NOT_FOUND'
 // spend the other pool.
 export const ACP_PASSTHROUGH_CODES = new Set([
   'REPLAY_OVERFLOW',
+  'IMAGE_BUDGET_EXCEEDED',
   'CONTEXT_WINDOW',
   'REFUSAL',
   'BAD_REQUEST',

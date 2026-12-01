@@ -6,10 +6,10 @@ import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { AcpBridge } from '../src/acp/runtime.mjs'
-import { buildChildEnv, prepareVibeHome, pruneSessionsDir, resolveVibeAcp, stableSessionsDir } from '../src/acp/config.mjs'
+import { buildChildEnv, cmdShimArgv, prepareVibeHome, pruneSessionsDir, resolveVibeAcp, stableSessionsDir } from '../src/acp/config.mjs'
 import { findExecutableInPath, isVibeAcpAvailable } from '../src/acp/config.mjs'
 import { JsonRpcPeer } from '../src/acp/jsonrpc.mjs'
-import { DEFAULT_MAX_REPLAY_BYTES, buildReplayText } from '../src/acp/openai.mjs'
+import { DEFAULT_MAX_REPLAY_BYTES, buildReplayText, positiveBudget, toPromptBlocks } from '../src/acp/openai.mjs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
 const fake = join(here, '..', 'fixtures', 'fake-vibe-acp.mjs')
@@ -225,6 +225,105 @@ test('the incremental path refuses oversized single messages with 413', async ()
   } finally {
     await acp.dispose()
   }
+})
+
+const inlineImage = (bytes = 8) => ({
+  type: 'image_url',
+  image_url: { url: `data:image/png;base64,${'A'.repeat(bytes)}` },
+})
+
+test('an over-budget image count is refused with 413 and keeps the child warm', async () => {
+  const acp = bridge({ maxImages: 2 })
+  try {
+    const warm = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'image-1',
+      payload: payload({ messages: [{ role: 'user', content: 'warm up' }] }),
+    }))
+    assert.equal(warm.status, 200)
+    assert.match(await warm.text(), /ok:turn=1/)
+
+    await assert.rejects(
+      acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+        session: 'image-1',
+        payload: payload({
+          messages: [
+            { role: 'user', content: 'warm up' },
+            { role: 'user', content: [{ type: 'text', text: 'look' }, inlineImage(), inlineImage(), inlineImage()] },
+          ],
+        }),
+      })),
+      (error) => error?.status === 413
+        && error?.code === 'IMAGE_BUDGET_EXCEEDED'
+        && /3 inline images/.test(error.message),
+    )
+    assert.equal(acp.stats.live, 1)
+
+    const retry = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'image-1',
+      payload: payload({
+        messages: [
+          { role: 'user', content: 'warm up' },
+          { role: 'user', content: 'after the image budget error' },
+        ],
+      }),
+    }))
+    assert.equal(retry.status, 200)
+    assert.match(await retry.text(), /ok:turn=2/)
+    assert.equal(acp.stats.live, 1)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('an oversized inline image is refused with 413 instead of being dropped', async () => {
+  const acp = bridge({ maxImageBytes: 32 })
+  try {
+    await assert.rejects(
+      acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+        session: 'image-2',
+        payload: payload({
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'look' }, inlineImage(64)] }],
+        }),
+      })),
+      (error) => error?.status === 413
+        && error?.code === 'IMAGE_BUDGET_EXCEEDED'
+        && /64 bytes of inline images/.test(error.message),
+    )
+    assert.equal(acp.stats.live, 1)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('a text-only request is never charged against the image budget', () => {
+  const blocks = toPromptBlocks(
+    [{ role: 'user', content: 'x'.repeat(512) }],
+    { maxBytes: 4096, maxImages: 1, maxImageBytes: 1 },
+  )
+  assert.equal(blocks.length, 1)
+  assert.equal(blocks[0].type, 'text')
+})
+
+test('a non-vision model does not carry images or hit the image budget', () => {
+  const blocks = toPromptBlocks(
+    [{ role: 'user', content: [{ type: 'text', text: 'hi' }, inlineImage(64)] }],
+    { supportsImages: false, maxImages: 1, maxImageBytes: 1 },
+  )
+  assert.equal(blocks.some((block) => block.type === 'image'), false)
+})
+
+test('positiveBudget ignores empty values and honours Infinity', () => {
+  assert.equal(positiveBudget('', 1234), 1234)
+  assert.equal(positiveBudget('   ', 1234), 1234)
+  assert.equal(positiveBudget(null, 1234), 1234)
+  assert.equal(positiveBudget(undefined, 1234), 1234)
+  assert.equal(positiveBudget(false, 1234), 1234)
+  assert.equal(positiveBudget(0, 1234), 1234)
+  assert.equal(positiveBudget(Number.NaN, 1234), 1234)
+  assert.equal(positiveBudget('Infinity', 1234), Infinity)
+  assert.equal(positiveBudget(Infinity, 1234), Infinity)
+  assert.equal(positiveBudget('2048', 1234), 2048)
+  assert.equal(positiveBudget(4096, 1234), 4096)
 })
 
 test('ACP parks a client tool call and resumes with its result', async () => {
@@ -838,6 +937,57 @@ test('buildChildEnv keeps an explicit noProxy from inheriting host NO_PROXY', ()
   assert.ok(!bypass.includes('leaked.example'), env.NO_PROXY)
   assert.ok(!bypass.includes('leaked2.example'), env.NO_PROXY)
   for (const host of ['localhost', '127.0.0.1', '::1']) assert.ok(bypass.includes(host), env.NO_PROXY)
+})
+
+test('buildChildEnv reuses an already-resolved proxy instead of probing again', () => {
+  let probed = 0
+  const env = buildChildEnv({
+    vibeHome: join(tmpdir(), 'magpie-acp-proxy-pre-resolved'),
+    apiKey: 'test-key',
+    // A string option would win over the resolved answer if the child resolved
+    // on its own, so "none" here proves the handed-over object is what counts.
+    proxyUrl: 'none',
+    resolved: { proxy: 'http://127.0.0.1:1080', bypass: ['internal.example'], source: 'option' },
+    base: { HTTPS_PROXY: 'http://127.0.0.1:7890' },
+    probe: () => {
+      probed += 1
+      return { proxy: '127.0.0.1:7899' }
+    },
+  })
+  assert.equal(probed, 0, 'a pre-resolved answer must not probe the system again')
+  assert.equal(env.HTTPS_PROXY, 'http://127.0.0.1:1080')
+  assert.equal(env.HTTP_PROXY, 'http://127.0.0.1:1080')
+  const bypass = env.NO_PROXY.split(',')
+  assert.ok(bypass.includes('internal.example'), env.NO_PROXY)
+  for (const host of ['localhost', '127.0.0.1', '::1']) assert.ok(bypass.includes(host), env.NO_PROXY)
+})
+
+test('cmdShimArgv hands a Windows .cmd shim to cmd.exe without splitting its path', () => {
+  const plain = cmdShimArgv('/usr/bin/node', ['--version'], { platform: 'linux' })
+  assert.equal(plain.file, '/usr/bin/node')
+  assert.deepEqual(plain.argv, ['--version'])
+  assert.equal(plain.windowsVerbatimArguments, false)
+
+  const shim = cmdShimArgv('C:\\Program Files\\uv\\vibe-acp.cmd', ['--version'], {
+    platform: 'win32',
+    comspec: 'C:\\Windows\\System32\\cmd.exe',
+  })
+  assert.equal(shim.file, 'C:\\Windows\\System32\\cmd.exe')
+  assert.deepEqual(shim.argv.slice(0, 3), ['/d', '/s', '/c'])
+  assert.equal(shim.windowsVerbatimArguments, true)
+  // /s strips exactly one outer pair, so the command line keeps its own pair
+  // and the spaced path stays a single argument.
+  assert.match(shim.argv[3], /^"".*--version"$/)
+  assert.match(shim.argv[3], /"C:\\Program Files\\uv\\vibe-acp\.cmd"/)
+
+  const bat = cmdShimArgv('C:\\tools\\vibe.bat', [], { platform: 'win32', comspec: 'cmd.exe' })
+  assert.equal(bat.file, 'cmd.exe')
+  assert.equal(bat.windowsVerbatimArguments, true)
+
+  const exe = cmdShimArgv('C:\\tools\\vibe-acp.exe', ['--version'], { platform: 'win32' })
+  assert.equal(exe.file, 'C:\\tools\\vibe-acp.exe')
+  assert.deepEqual(exe.argv, ['--version'])
+  assert.equal(exe.windowsVerbatimArguments, false)
 })
 
 test('pruneSessionsDir drops aged and surplus session entries but keeps the root', async () => {
