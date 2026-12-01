@@ -166,3 +166,24 @@ for (const stream of [false, true]) {
     }
   })
 }
+
+test('ACP keeps a fresh park on its slot under pressure instead of evicting it', async () => {
+  const acp = bridge({ maxSessions: 1, parkedEvictAfterMs: 60_000 })
+  try {
+    const { conv } = await park(acp, 'park-fresh')
+    const child = conv.child
+    assert.equal(acp.stats.parked, 1)
+    // The park is brand new and well inside the grace window, so a new session
+    // must be rejected rather than silently killing the child the client is
+    // still running its tools on.
+    await assert.rejects(
+      chat(acp, 'park-fresh-pressure'),
+      (error) => error?.status === 503 && error?.code === 'MAX_SESSIONS',
+    )
+    assert.equal(conv.alive, true)
+    assert.equal(conv.child, child)
+    assert.equal(acp.stats.parked, 1)
+  } finally {
+    await acp.dispose()
+  }
+})
