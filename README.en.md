@@ -112,6 +112,7 @@ How the bridge works:
 | `maxReplayBytes` | 4194304 | transcript budget for a cold replay; exceeding it returns 413 so the client can compact instead of a silent truncation |
 | `maxImages` | 20 | inline images allowed in one request; beyond it the request fails with 413 so the Magpie gateway strips images and retries |
 | `maxImageBytes` | 8388608 | total base64 byte cap across all inline images in one request (8 MiB); over it the request fails with 413 instead of dropping images silently |
+| `maxTotalBytes` | 12582912 (+65536) | hard cap on replay text plus images combined, defaulting to `maxReplayBytes + maxImageBytes + 64 KiB`; skipped when a request carries no images so plain text never trips the boundary |
 | `firstOutputMs` | 720000 | first-byte budget |
 | `idleMs` | 300000 | idle budget between stream chunks |
 | `includeApiSurface` | `false` | also expose `codestral` / `ministral` / `pixtral`; also togglable live via the Magpie panel's `Show API-surface models` option |

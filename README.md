@@ -110,6 +110,7 @@ vibe-acp --version
 | `maxReplayBytes` | 4194304 | 冷重建时允许回放的历史字节预算；超过就返回 413 让客户端压缩后重试，绝不静默截断 |
 | `maxImages` | 20 | 单次请求允许携带的内联图片张数；超限直接 413，让 Magpie 网关剥图后重试 |
 | `maxImageBytes` | 8388608 | 单次请求全部内联图片的 base64 累计字节上限（8 MiB）；超限同样 413，绝不静默丢图 |
+| `maxTotalBytes` | 12582912 (+65536) | 文本重放与图片合计的硬上限，默认 `maxReplayBytes + maxImageBytes + 64 KiB`；无图片时跳过该项，避免纯文本卡在边界 |
 | `firstOutputMs` | 720000 | 首字节预算 |
 | `idleMs` | 300000 | 流式 chunk 之间的空闲预算 |
 | `includeApiSurface` | `false` | 是否放出 `codestral` / `ministral` / `pixtral`；也可在 Magpie 面板的 `Show API-surface models` 开关实时切换 |
