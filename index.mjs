@@ -342,10 +342,10 @@ export async function server(input = {}, options = {}) {
   if (engine !== 'direct') {
     authOptions.push({
       key: 'acp_debug',
-      label: 'Log ACP subprocess stderr',
-      labels: { zh: '输出 ACP 子进程调试日志' },
-      description: 'Write vibe-acp stderr diagnostics to Magpie plugin logs.',
-      descriptions: { zh: '将 vibe-acp stderr 诊断输出到 Magpie 插件日志。' },
+      label: 'Log ACP debug output',
+      labels: { zh: '输出 ACP 调试日志' },
+      description: 'Write vibe-acp stderr diagnostics and the auto engine per-request routing decision to Magpie plugin logs.',
+      descriptions: { zh: '将 vibe-acp stderr 诊断与 auto 引擎每轮的路由结果写入 Magpie 插件日志。' },
       default: options.debug === true,
     })
   }
@@ -559,6 +559,7 @@ export async function server(input = {}, options = {}) {
                 evictBridge(key)
               },
               onSuccess: () => acpQuotaBlockedUntil.delete(key),
+              isDebug: () => readBoolOption('acp_debug', options.debug),
               log,
             }),
           }

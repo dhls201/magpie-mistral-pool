@@ -995,6 +995,23 @@ test('createAutoFetch tags a chat with the engine that served it', async () => {
   assert.equal(seen[0].url, CHAT_URL)
 })
 
+test('createAutoFetch says when ACP served the request, and only under ACP debug', async () => {
+  const run = async (isDebug) => {
+    const logs = []
+    const fetchAuto = autoFetchFor({
+      isDebug,
+      log: (level, message) => logs.push(level + ': ' + message),
+    })
+    const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+    assert.equal(response.headers.get('x-magpie-engine'), 'acp')
+    return logs
+  }
+  assert.deepEqual(await run(() => true), ['debug: engine auto: served by vibe-acp'])
+  // The header alone cannot be trusted through the Magpie gateway, so the
+  // quiet path stays quiet until the user asks for ACP debug.
+  assert.deepEqual(await run(() => false), [])
+})
+
 test('createAutoFetch falls back on a 402 response and cools the pool down', async () => {
   let cooled = 0
   const fetchAuto = autoFetchFor({

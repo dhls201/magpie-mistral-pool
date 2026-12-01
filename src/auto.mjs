@@ -204,8 +204,22 @@ export function createAutoFetch({
   onUnavailable,
   onAuthInvalid,
   onSuccess,
+  isDebug,
   log,
 }) {
+  // The ACP success path is the quiet one, so it only speaks up when the
+  // acp_debug toggle is on: logs stay readable for everyone else.
+  const logDebug = (message) => {
+    let enabled = true
+    if (typeof isDebug === 'function') {
+      try {
+        enabled = isDebug() === true
+      } catch {
+        enabled = false
+      }
+    }
+    if (enabled) log?.('debug', message)
+  }
   return async function autoFetch(input, init = {}) {
     const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
     const url = request ? request.url : String(input)
@@ -334,6 +348,9 @@ export function createAutoFetch({
       return afterAcp('402 from the Vibe pool') ?? jsonErrorResponse(quotaError)
     }
     onSuccess?.()
+    // Settles the "which pool paid?" question without digging into billing:
+    // the absence of the warn line above plus this line both point at ACP.
+    logDebug('engine auto: served by vibe-acp')
     return tagEngine(response, 'acp')
   }
 }
