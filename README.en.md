@@ -100,7 +100,7 @@ How the bridge works:
 | `proxyUrl` | empty (auto-detect) | outbound proxy: URL / `system` / `none`; also handed to the ACP child |
 | `noProxy` | empty (reads `NO_PROXY`) | direct-connect exceptions, comma separated, `*` / `.domain` / CIDR supported; an explicit list overrides the host `NO_PROXY`/`no_proxy` and is mirrored into the ACP child |
 | `vibeAcpPath` | `PATH` (`PATHEXT` first, `where.exe` as the Windows fallback) | pin `vibe-acp` explicitly |
-| `vibeAcpArgs` | `[]` | test-only wrapper args, used with `vibeAcpPath` |
+| `vibeAcpArgs` | `[]` | test-only wrapper args, used with `vibeAcpPath`; under a `.cmd`/`.bat` wrapper, args with spaces or `; , =` metacharacters (and empty args) are quoted whole |
 | `maxSessions` | 8 | concurrent ACP sessions per bridge (four windows plus a compaction slot already need five) |
 | `maxBridges` | 4 | per-key bridge instances; idle ones are reclaimed LRU |
 | `bridgeTtlMs` | 1800000 | recycle a fully idle bridge (no active request/session) after this long; `0` or `false` disables |
@@ -286,8 +286,9 @@ release splits the entry point and runtime into `src/signin.mjs` / `src/auto.mjs
 / `src/acp/pool.mjs` and `src/acp/turn.mjs` / `src/acp/cleanup.mjs` (a pure move:
 `export default` and the `_internal` contract are unchanged), resolves the proxy
 once (plugin and child share the same decision), launches Windows `.cmd`/`.bat`
-through `ComSpec`, and stops marking `signIn: "expired"` when only one billing
-endpoint fails.
+through `ComSpec` (arguments with spaces or `; , =` metacharacters, and empty
+arguments, are quoted whole), and stops marking `signIn: "expired"` when only one
+billing endpoint fails.
 
 ## Troubleshooting
 

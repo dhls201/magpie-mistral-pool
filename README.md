@@ -98,7 +98,7 @@ vibe-acp --version
 | `proxyUrl` | 空（自动探测） | 出站代理：URL / `system` / `none`，同时下发给 ACP 子进程 |
 | `noProxy` | 空（读 `NO_PROXY`） | 直连例外，逗号分隔，支持 `*`、`.domain`、CIDR；显式填写时覆盖宿主 `NO_PROXY`/`no_proxy`，并同步下发 ACP 子进程 |
 | `vibeAcpPath` | 走 `PATH`（`PATHEXT` 优先，Windows 再回落 `where.exe`） | 显式指定 `vibe-acp` |
-| `vibeAcpArgs` | `[]` | 仅供测试用包装器，需与 `vibeAcpPath` 一起用 |
+| `vibeAcpArgs` | `[]` | 仅供测试用包装器，需与 `vibeAcpPath` 一起用；`.cmd`/`.bat` 包装器下，含空格或 `; , =` 等元字符、以及空参数的实参会整段加引号 |
 | `maxSessions` | 8 | 单个桥里并发的 ACP 会话上限（4 个窗口并发 + 压缩会占第 5 槽，故默认给到 8） |
 | `maxBridges` | 4 | 按 key 区分的桥实例上限，LRU 回收空闲桥 |
 | `bridgeTtlMs` | 1800000 | 空闲桥整体回收阈值：无活跃请求/会话且闲置超过该时长即销毁（0 或 false 关闭） |
@@ -254,7 +254,7 @@ REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
 `auto` 会把它原样透传（不冷却、不回落），由 Magpie 网关剥图后在同一温热会话上重试。
 同一版还把入口与运行时拆成 `src/signin.mjs` / `src/auto.mjs` / `src/acp/pool.mjs` 与
 `src/acp/turn.mjs` / `src/acp/cleanup.mjs`（纯搬移，`export default` 与 `_internal` 契约不变），
-代理只解析一次（插件直连与子进程严格同源）、Windows `.cmd`/`.bat` 统一经 `ComSpec` 启动，
+代理只解析一次（插件直连与子进程严格同源）、Windows `.cmd`/`.bat` 统一经 `ComSpec` 启动（含空格、`; , =` 等元字符与空参数的实参会整段加引号），
 计费单边失败只写诊断而不再误标 `signIn: "expired"`。
 
 ## 排错

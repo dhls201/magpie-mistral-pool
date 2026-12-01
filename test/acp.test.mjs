@@ -1065,13 +1065,17 @@ test('cmdShimArgv quotes cmd metacharacters and refuses cmd variable expansion',
   // An unquoted "&" would end the command line there, so the whole argument
   // has to keep its own pair of quotes.
   assert.ok(shim.argv[3].includes('"C:/p&q"'), shim.argv[3])
-  for (const meta of ['|', '<', '>', '^', '(', ')']) {
+  for (const meta of ['|', '<', '>', '^', '(', ')', ';', ',', '=']) {
     const withMeta = cmdShimArgv('C:\\tools\\vibe-acp.cmd', ['a' + meta + 'b'], {
       platform: 'win32',
       comspec: 'cmd.exe',
     })
     assert.ok(withMeta.argv[3].includes('"a' + meta + 'b"'), withMeta.argv[3])
   }
+  // An empty argument must survive as its own pair of quotes instead of
+  // collapsing into the surrounding command line.
+  const empty = cmdShimArgv('C:\\tools\\vibe-acp.cmd', ['', 'x'], { platform: 'win32', comspec: 'cmd.exe' })
+  assert.ok(empty.argv[3].includes('""'), empty.argv[3])
   // cmd expands %NAME% before the shim runs, even inside double quotes, so
   // there is no verbatim form: refuse rather than silently reshape the value.
   assert.throws(

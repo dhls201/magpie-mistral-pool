@@ -442,8 +442,11 @@ export function isCmdShim(binary, platform = process.platform) {
 }
 
 // cmd.exe reads these as syntax even in the middle of a bare argument: an "&"
-// in a path would end the command there, and "|", "<", ">" would redirect it.
-const CMD_SYNTAX = /[\s"&|<>^()]/
+// in a path would end the command there, "|", "<", ">" would redirect it, and
+// ";", ",", "=" split the argument (so a bare "--flag=val" loses its value).
+// If someone ever passes /v:on to cmd.exe, a "!" delayed expansion would also
+// bite; we never do, so that remains out of scope here.
+const CMD_SYNTAX = /[\s"&|<>^();,=]/
 // cmd expands %NAME% before the shim ever runs, even inside double quotes, so a
 // percent pair has no verbatim form: refuse it instead of silently reshaping it.
 const CMD_VARIABLE = /%[^%]*%/
@@ -459,7 +462,7 @@ function quoteCommandLine(parts) {
           `A .cmd/.bat command line cannot carry the cmd variable in "${text}"; use a wrapper script that takes the value from the environment instead`,
         )
       }
-      return CMD_SYNTAX.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+      return text.length === 0 || CMD_SYNTAX.test(text) ? `"${text.replace(/"/g, '""')}"` : text
     })
     .join(' ')
   return `"${quoted}"`
