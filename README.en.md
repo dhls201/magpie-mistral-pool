@@ -110,6 +110,8 @@ How the bridge works:
 | `sessionRetentionDays` | 30 | prune stored sessions whose mtime is older than N days (`0` disables) |
 | `maxSavedSessions` | 200 | keep only the newest N stored session entries (`0` disables) |
 | `maxReplayBytes` | 4194304 | transcript budget for a cold replay; exceeding it returns 413 so the client can compact instead of a silent truncation |
+| `maxImages` | 20 | inline images allowed in one request; beyond it the request fails with 413 so the Magpie gateway strips images and retries |
+| `maxImageBytes` | 8388608 | decoded size cap for a single inline image (8 MiB); over it the request fails with 413 instead of dropping the image silently |
 | `firstOutputMs` | 720000 | first-byte budget |
 | `idleMs` | 300000 | idle budget between stream chunks |
 | `includeApiSurface` | `false` | also expose `codestral` / `ministral` / `pixtral`; also togglable live via the Magpie panel's `Show API-surface models` option |
@@ -274,6 +276,18 @@ no fallback) — an exhausted *replay budget* can no longer read as an exhausted
 402, a missing CLI and a body above 32 MiB, and `maxSessions` defaults to 8 so
 four windows plus a compaction no longer hit `503 MAX_SESSIONS`.
 
+Since v0.2.0, inline images carry an explicit budget: `maxImages` (20 by default)
+and `maxImageBytes` (8 MiB each) fail the request with **413
+`IMAGE_BUDGET_EXCEEDED`** rather than dropping an image silently, and without
+restarting the child. `auto` passes it through (no cooldown, no fallback), so the
+Magpie gateway can strip images and retry on the same warm session. The same
+release splits the entry point and runtime into `src/signin.mjs` / `src/auto.mjs`
+/ `src/acp/pool.mjs` and `src/acp/turn.mjs` / `src/acp/cleanup.mjs` (a pure move:
+`export default` and the `_internal` contract are unchanged), resolves the proxy
+once (plugin and child share the same decision), launches Windows `.cmd`/`.bat`
+through `ComSpec`, and stops marking `signIn: "expired"` when only one billing
+endpoint fails.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -285,6 +299,7 @@ four windows plus a compaction no longer hit `503 MAX_SESSIONS`.
 | 429 | Magpie's own retry semantics apply; the plugin invents no cooldown |
 | 499 / session interruptions | the client canceled the call or hit its own timeout (most cancels arrive in <200ms per the gateway log; the upstream never sees a reason); since v0.1.3 the ACP child stays warm and retries resume on the same session |
 | 413 REPLAY_OVERFLOW | the compacted history exceeds `maxReplayBytes` (4 MiB by default), or a single message on the incremental path does not fit the same budget; compact/trim further on the client side and retry — the child and cache stay warm, and `auto` never bills the `$30` pool for it |
+| 413 IMAGE_BUDGET_EXCEEDED | one turn carries more than `maxImages` (20 by default) or a single image above `maxImageBytes` (8 MiB by default); let the gateway strip history images or send smaller ones and retry — it never touches the `$30` pool |
 | Timeouts | raise `firstOutputMs` / `idleMs` and check the proxy is reachable; a timeout before any byte is `TRANSPORT_TIMEOUT_FIRST_OUTPUT`, a stalled stream `TRANSPORT_TIMEOUT_IDLE` |
 | Proxy ignored | check the `proxy: <source> <url>` log line — only `option` / `environment` / `windows` (plus `system` for a forced probe) count as a hit; a PAC-only system proxy is not parsed and goes direct, so set `proxyUrl` when unsure. On Node, `undici` is still required |
 | Stale quota card | GUI cache; reopen the settings page or restart the Magpie plugin host |
@@ -311,13 +326,15 @@ CI (`.github/workflows/ci.yml`) runs `node --test` and `npm pack --dry-run` on u
 
 | Path | Contents |
 | --- | --- |
-| `index.mjs` | plugin entry: provider, auth, billing, chat |
+| `index.mjs` | plugin entry: provider, auth, billing, chat, and the three engines |
+| `src/auto.mjs` | `auto` engine: ACP first, 402 / missing-CLI fallback, cooldowns and the passthrough table |
+| `src/signin.mjs` | sign-in: browser flow, poll, exchange and the control-plane UA |
 | `src/core.mjs` | constants, Vibe-surface model list, key-type detection, header cleanup |
 | `src/billing.mjs` | subscription / budget reads mapped into Magpie usage windows |
 | `src/thinking.mjs` | rewrites stored reasoning into Mistral's typed content parts |
 | `src/proxy.mjs` | proxy lookup: option / environment / Windows system proxy, NO_PROXY rule matching |
 | `src/transport.mjs` | 720 s / 300 s watchdogs, proxy, retry boundaries |
-| `src/acp/` | ACP runtime, JSON-RPC, MCP server, OpenAI mapping, child config |
+| `src/acp/` | ACP runtime (`runtime` / `turn` / `cleanup` / `pool`), JSON-RPC, MCP server, OpenAI mapping, child config |
 | `test/` | `node --test` unit and contract tests |
 | `scripts/` | live smoke tests and the dual-pool billing probe |
 

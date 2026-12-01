@@ -108,6 +108,8 @@ vibe-acp --version
 | `sessionRetentionDays` | 30 | 会话存储按 mtime 清理超过 N 天的历史条目（0 关闭） |
 | `maxSavedSessions` | 200 | 会话存储最多保留最新 N 条记录（0 关闭） |
 | `maxReplayBytes` | 4194304 | 冷重建时允许回放的历史字节预算；超过就返回 413 让客户端压缩后重试，绝不静默截断 |
+| `maxImages` | 20 | 单次请求允许携带的内联图片张数；超限直接 413，让 Magpie 网关剥图后重试 |
+| `maxImageBytes` | 8388608 | 单张内联图片的解码字节上限（8 MiB）；超限同样 413，绝不静默丢图 |
 | `firstOutputMs` | 720000 | 首字节预算 |
 | `idleMs` | 300000 | 流式 chunk 之间的空闲预算 |
 | `includeApiSurface` | `false` | 是否放出 `codestral` / `ministral` / `pixtral`；也可在 Magpie 面板的 `Show API-surface models` 开关实时切换 |
@@ -246,6 +248,14 @@ REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
 可用 `maxReplayBytes` 调整；`disable_acp_fallback` 覆盖 402、缺 CLI 与超 32 MiB 不可回放三种情况；
 `maxSessions` 默认从 4 提到 8，四个窗口加一次压缩不再撞 `503 MAX_SESSIONS`。
 
+从 v0.2.0 起，内联图片有了明确预算：`maxImages`（默认 20 张）与 `maxImageBytes`
+（默认 8 MiB / 张）超限直接返回 **413 `IMAGE_BUDGET_EXCEEDED`**，既不静默丢图、也不重建子进程；
+`auto` 会把它原样透传（不冷却、不回落），由 Magpie 网关剥图后在同一温热会话上重试。
+同一版还把入口与运行时拆成 `src/signin.mjs` / `src/auto.mjs` / `src/acp/pool.mjs` 与
+`src/acp/turn.mjs` / `src/acp/cleanup.mjs`（纯搬移，`export default` 与 `_internal` 契约不变），
+代理只解析一次（插件直连与子进程严格同源）、Windows `.cmd`/`.bat` 统一经 `ComSpec` 启动，
+计费单边失败只写诊断而不再误标 `signIn: "expired"`。
+
 ## 排错
 
 | 现象 | 处理 |
@@ -257,6 +267,7 @@ REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
 | 429 | 走 Magpie 自己的重试语义，插件不发明冷却 |
 | 499 / 会话中断 | 客户端主动取消或其自身超时（网关日志里多数 <200ms 撤回，上游看不到原因）；v0.1.3 起不再杀 ACP 子进程，重试在温热会话上续跑 |
 | 413 REPLAY_OVERFLOW | 客户端压缩后的历史超过 `maxReplayBytes`（默认 4 MiB），或增量路径单条消息放不进同一预算；在客户端侧进一步精简后重试，子进程与缓存保持热态。`auto` 不会把它当额度耗尽去动用 `$30` 池 |
+| 413 IMAGE_BUDGET_EXCEEDED | 单轮内联图片超过 `maxImages`（默认 20 张）或单张超过 `maxImageBytes`（默认 8 MiB）；让网关剥掉历史图或换小图后重试，同样不会动用 `$30` 池 |
 | 超时 | 调大 `firstOutputMs` / `idleMs`；首字节前超时是 `TRANSPORT_TIMEOUT_FIRST_OUTPUT`，流卡住是 `TRANSPORT_TIMEOUT_IDLE`；也要确认代理可达 |
 | 代理没生效 | 先看日志里的 `proxy: <source> <url>`，只有 `option` / `environment` / `windows` 才算命中；只配了 PAC 的系统代理不解析，会按直连处理，不确定就直接填 `proxyUrl`。Node 下还需要装 `undici` |
 | 面板还是旧额度 | GUI 缓存，重开设置页或重启 Magpie 插件宿主 |
@@ -283,13 +294,15 @@ CI（`.github/workflows/ci.yml`）在 ubuntu / windows / macos × node 20/22/24 
 
 | 路径 | 内容 |
 | --- | --- |
-| `index.mjs` | 插件入口：provider 定义、auth、billing、chat |
+| `index.mjs` | 插件入口：provider 定义、auth、billing、chat，装配三个引擎 |
+| `src/auto.mjs` | `auto` 引擎：ACP 优先、402/缺 CLI 回落、冷却与透传码表 |
+| `src/signin.mjs` | 登录：浏览器 sign-in、poll、exchange 与控制面 UA |
 | `src/core.mjs` | 常量、Vibe surface 模型表、key 类型判定、请求头清洗 |
 | `src/billing.mjs` | subscription / budget 读取，映射成 Magpie 的用量窗口 |
 | `src/thinking.mjs` | 把历史思考字段改写成 Mistral 接受的 typed content part |
 | `src/proxy.mjs` | 代理解析：选项 / 环境变量 / Windows 系统代理、NO_PROXY 例外匹配 |
 | `src/transport.mjs` | 720 s / 300 s 双层看门狗、代理、重试边界 |
-| `src/acp/` | ACP 运行时、JSON-RPC、MCP server、OpenAI 映射、子进程配置 |
+| `src/acp/` | ACP 运行时（`runtime` / `turn` / `cleanup` / `pool`）、JSON-RPC、MCP server、OpenAI 映射、子进程配置 |
 | `test/` | `node --test` 单元与契约测试 |
 | `scripts/` | 真实联网冒烟与双池余额探针 |
 
