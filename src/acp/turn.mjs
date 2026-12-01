@@ -1,0 +1,270 @@
+// The state a single conversation moves through: its turn queue, the parked
+// tool calls, and the cumulative-usage bookkeeping that keeps a turn's
+// prompt_tokens honest. Also the error mapping every ACP failure crosses on its
+// way out, so a status code is decided in one place.
+
+import { randomBytes } from 'node:crypto'
+
+export const DEFAULT_FIRST_OUTPUT_MS = 720_000
+export const DEFAULT_SESSION_TTL_MS = 10 * 60 * 1_000
+export const DEFAULT_RELAY_MS = 45_000
+export const DEFAULT_CANCEL_SETTLE_MS = 5_000
+export const DEFAULT_MAX_SESSIONS = 8
+const MAX_TOOL_TEXT_BYTES = 256 * 1024
+export const PARK_SETTLE_MS = 150
+export const AWAIT_TOOL = 'magpie_await_result'
+export const SOFT_REPLAY_NOTE = '<magpie_note>\nThe client rewrote this conversation history (context compaction). The transcript below is the full authoritative history for this session.\n</magpie_note>'
+
+export class AcpError extends Error {
+  constructor(message, code = 'PROVIDER_ERROR', status = 500) {
+    super(message)
+    this.name = 'AcpError'
+    this.code = code
+    this.status = status
+  }
+}
+
+export class Queue {
+  constructor() {
+    this.items = []
+    this.waiters = []
+    this.closed = false
+  }
+
+  push(item) {
+    this.items.push(item)
+    this.waiters.shift()?.(true)
+  }
+
+  shift() {
+    return this.items.shift()
+  }
+
+  peek() {
+    return this.items[0]
+  }
+
+  close() {
+    this.closed = true
+    const waiters = this.waiters
+    this.waiters = []
+    for (const wake of waiters) wake(false)
+  }
+
+  async wait(signal, timeoutMs) {
+    if (this.closed) return false
+    if (this.items.length > 0) return true
+    if (signal?.aborted) return false
+    return new Promise((resolve) => {
+      let done = false
+      let timer
+      const settle = (ok) => {
+        if (done) return
+        done = true
+        if (timer !== undefined) clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+        const index = this.waiters.indexOf(wake)
+        if (index >= 0) this.waiters.splice(index, 1)
+        resolve(ok)
+      }
+      const wake = (ok) => settle(ok)
+      const onAbort = () => settle(false)
+      this.waiters.push(wake)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => settle(false), timeoutMs)
+        timer.unref?.()
+      }
+    })
+  }
+}
+
+export function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+export function delay(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+}
+
+export function throwIfAborted(signal) {
+  if (signal?.aborted) throw new AcpError('Request aborted', 'ABORTED', 499)
+}
+
+export async function waitFor(promise, timeoutMs, signal) {
+  let timer
+  let onAbort
+  try {
+    await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new AcpError('Timed out waiting for the conversation lock', 'TIMEOUT', 503)), timeoutMs)
+        timer.unref?.()
+        onAbort = () => reject(new AcpError('Request aborted', 'ABORTED', 499))
+        signal?.addEventListener('abort', onAbort, { once: true })
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    if (onAbort) signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+export class Turn {
+  constructor(tag, generation) {
+    this.tag = tag
+    this.generation = generation
+    this.events = new Queue()
+    this.calls = new Map()
+    this.pendingCalls = new Map()
+    this.finished = false
+    this.settled = false
+    this.produced = false
+    this.usage = undefined
+    this.contextTokens = undefined
+    this.steps = undefined
+    this.aborted = false
+  }
+
+  park(name, args) {
+    const call = {
+      id: `call_${randomBytes(12).toString('hex')}`,
+      name,
+      argumentsJson: JSON.stringify(args ?? {}),
+      result: deferred(),
+    }
+    this.calls.set(call.id, call)
+    this.events.push({ kind: 'park', call })
+    return call
+  }
+
+  onUpdate(update) {
+    if (!update || typeof update !== 'object') return
+    const kind = update.sessionUpdate
+    if (kind === 'usage_update') {
+      const meta = update._meta && typeof update._meta === 'object' ? update._meta : {}
+      const used = Number(update.used)
+      if (Number.isFinite(used) && used >= 0) this.contextTokens = used
+      if (typeof meta.promptTokens === 'number' || typeof meta.completionTokens === 'number') {
+        this.usage = {
+          inputTokens: Math.max(Number(this.usage?.inputTokens ?? 0), Number(meta.promptTokens ?? 0)),
+          outputTokens: Math.max(Number(this.usage?.outputTokens ?? 0), Number(meta.completionTokens ?? 0)),
+          cachedReadTokens: Math.max(Number(this.usage?.cachedReadTokens ?? 0), Number(meta.cachedTokens ?? 0)),
+        }
+      }
+      if (typeof meta.steps === 'number' && Number.isFinite(meta.steps)) {
+        this.steps = Math.max(this.steps ?? 0, meta.steps)
+      }
+      return
+    }
+    const text = update.content?.type === 'text' ? String(update.content.text ?? '') : ''
+    if (!text) return
+    if (kind === 'agent_message_chunk') {
+      this.produced = true
+      this.events.push({ kind: 'text', text })
+    } else if (kind === 'agent_thought_chunk') {
+      this.produced = true
+      this.events.push({ kind: 'thought', text })
+    }
+  }
+
+  done(result) {
+    this.settled = true
+    this.events.push({ kind: 'done', result })
+  }
+
+  fail(error) {
+    this.settled = true
+    this.events.push({ kind: 'error', error })
+  }
+
+  abandon(reason) {
+    this.aborted = true
+    this.events.close()
+    for (const call of this.calls.values()) {
+      call.result.resolve({ content: [{ type: 'text', text: reason }], isError: true })
+    }
+    this.pendingCalls.clear()
+  }
+}
+
+export class Conversation {
+  constructor(key, tag) {
+    this.key = key
+    this.tag = tag
+    this.child = undefined
+    this.peer = undefined
+    this.sessionId = undefined
+    this.serverName = undefined
+    this.tenantKey = undefined
+    this.runnerDir = undefined
+    this.model = undefined
+    this.effort = undefined
+    this.fingerprint = undefined
+    this.knownDigests = undefined
+    this.prevDigests = undefined
+    this.tools = []
+    this.turn = undefined
+    this.activePrompt = undefined
+    this.reportedUsage = { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, steps: -1 }
+    this.generation = 0
+    this.lastUsed = Date.now()
+    this.alive = false
+    this.opening = false
+  }
+}
+
+export function mapError(error) {
+  if (error instanceof AcpError) return error
+  if (error?.code === 'REPLAY_OVERFLOW') return new AcpError(error.message, 'REPLAY_OVERFLOW', 413)
+  if (error?.code === 'CLI_NOT_FOUND') return new AcpError(String(error.message ?? error), 'CLI_NOT_FOUND', 500)
+  if (
+    error?.code === 'ENOENT'
+    || error?.code === 'EACCES'
+    || error?.cause?.code === 'ENOENT'
+    || error?.cause?.code === 'EACCES'
+  ) {
+    return new AcpError(String(error.message ?? error), 'CLI_NOT_FOUND', 500)
+  }
+  const rpc = error?.rpc
+  const code = Number(rpc?.code)
+  const message = String(rpc?.message ?? error?.message ?? error ?? 'Mistral Vibe ACP failed')
+  if (code === -32000) return new AcpError(message, 'AUTH_OR_QUOTA', 402)
+  if (code === -31001) return new AcpError(message, 'RATE_LIMIT', 429)
+  if (code === -31004) return new AcpError(message, 'CONTEXT_WINDOW', 400)
+  if (code === -31005) return new AcpError(message, 'REFUSAL', 400)
+  if (/\b402\b|billing|budget exhausted|insufficient|quota|credit/i.test(message)) return new AcpError(message, 'QUOTA', 402)
+  if (/\b401\b|\b403\b|unauthor|invalid.*key/i.test(message)) return new AcpError(message, 'AUTH', 401)
+  if (/\b429\b|rate.?limit/i.test(message)) return new AcpError(message, 'RATE_LIMIT', 429)
+  return new AcpError(message, 'PROVIDER_ERROR', 500)
+}
+
+export function jsonResponse(value, status = 200) {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  })
+}
+
+export function clampToolText(text) {
+  const value = String(text ?? '')
+  const bytes = Buffer.byteLength(value, 'utf8')
+  if (bytes <= MAX_TOOL_TEXT_BYTES) return value
+  let end = Math.min(value.length, MAX_TOOL_TEXT_BYTES)
+  let kept = Buffer.byteLength(value.slice(0, end), 'utf8')
+  while (end > 0 && kept > MAX_TOOL_TEXT_BYTES) {
+    const over = kept - MAX_TOOL_TEXT_BYTES
+    end = Math.max(0, end - Math.max(1, Math.ceil(over / 3)))
+    kept = Buffer.byteLength(value.slice(0, end), 'utf8')
+  }
+  return `${value.slice(0, end)}\n\n[truncated ${bytes - kept} bytes by Magpie ACP bridge]`
+}
