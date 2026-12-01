@@ -109,7 +109,7 @@ vibe-acp --version
 | `maxSavedSessions` | 200 | 会话存储最多保留最新 N 条记录（0 关闭） |
 | `maxReplayBytes` | 4194304 | 冷重建时允许回放的历史字节预算；超过就返回 413 让客户端压缩后重试，绝不静默截断 |
 | `maxImages` | 20 | 单次请求允许携带的内联图片张数；超限直接 413，让 Magpie 网关剥图后重试 |
-| `maxImageBytes` | 8388608 | 单张内联图片的解码字节上限（8 MiB）；超限同样 413，绝不静默丢图 |
+| `maxImageBytes` | 8388608 | 单次请求全部内联图片的 base64 累计字节上限（8 MiB）；超限同样 413，绝不静默丢图 |
 | `firstOutputMs` | 720000 | 首字节预算 |
 | `idleMs` | 300000 | 流式 chunk 之间的空闲预算 |
 | `includeApiSurface` | `false` | 是否放出 `codestral` / `ministral` / `pixtral`；也可在 Magpie 面板的 `Show API-surface models` 开关实时切换 |
@@ -249,7 +249,7 @@ REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
 `maxSessions` 默认从 4 提到 8，四个窗口加一次压缩不再撞 `503 MAX_SESSIONS`。
 
 从 v0.2.0 起，内联图片有了明确预算：`maxImages`（默认 20 张）与 `maxImageBytes`
-（默认 8 MiB / 张）超限直接返回 **413 `IMAGE_BUDGET_EXCEEDED`**，既不静默丢图、也不重建子进程；
+（全部内联图片 base64 累计默认 8 MiB）超限直接返回 **413 `IMAGE_BUDGET_EXCEEDED`**，既不静默丢图、也不重建子进程；
 `auto` 会把它原样透传（不冷却、不回落），由 Magpie 网关剥图后在同一温热会话上重试。
 同一版还把入口与运行时拆成 `src/signin.mjs` / `src/auto.mjs` / `src/acp/pool.mjs` 与
 `src/acp/turn.mjs` / `src/acp/cleanup.mjs`（纯搬移，`export default` 与 `_internal` 契约不变），
@@ -267,7 +267,7 @@ REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
 | 429 | 走 Magpie 自己的重试语义，插件不发明冷却 |
 | 499 / 会话中断 | 客户端主动取消或其自身超时（网关日志里多数 <200ms 撤回，上游看不到原因）；v0.1.3 起不再杀 ACP 子进程，重试在温热会话上续跑 |
 | 413 REPLAY_OVERFLOW | 客户端压缩后的历史超过 `maxReplayBytes`（默认 4 MiB），或增量路径单条消息放不进同一预算；在客户端侧进一步精简后重试，子进程与缓存保持热态。`auto` 不会把它当额度耗尽去动用 `$30` 池 |
-| 413 IMAGE_BUDGET_EXCEEDED | 单轮内联图片超过 `maxImages`（默认 20 张）或单张超过 `maxImageBytes`（默认 8 MiB）；让网关剥掉历史图或换小图后重试，同样不会动用 `$30` 池 |
+| 413 IMAGE_BUDGET_EXCEEDED | 单轮内联图片超过 `maxImages`（默认 20 张）或全部图片 base64 累计超过 `maxImageBytes`（默认 8 MiB）；让网关剥掉历史图或换小图后重试，同样不会动用 `$30` 池 |
 | 超时 | 调大 `firstOutputMs` / `idleMs`；首字节前超时是 `TRANSPORT_TIMEOUT_FIRST_OUTPUT`，流卡住是 `TRANSPORT_TIMEOUT_IDLE`；也要确认代理可达 |
 | 代理没生效 | 先看日志里的 `proxy: <source> <url>`，只有 `option` / `environment` / `windows` 才算命中；只配了 PAC 的系统代理不解析，会按直连处理，不确定就直接填 `proxyUrl`。Node 下还需要装 `undici` |
 | 面板还是旧额度 | GUI 缓存，重开设置页或重启 Magpie 插件宿主 |

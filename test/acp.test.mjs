@@ -326,6 +326,73 @@ test('positiveBudget ignores empty values and honours Infinity', () => {
   assert.equal(positiveBudget(4096, 1234), 4096)
 })
 
+test('soft-replay enforces the image budget with 413 without killing the warm child', async () => {
+  const acp = bridge({ maxImageBytes: 32 })
+  try {
+    const warm = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'image-soft-replay',
+      payload: payload({
+        messages: [{ role: 'user', content: 'warm up' }],
+      }),
+    }))
+    assert.equal(warm.status, 200)
+    assert.match(await warm.text(), /ok:turn=1/)
+
+    await assert.rejects(
+      acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+        session: 'image-soft-replay',
+        payload: payload({
+          messages: [
+            { role: 'user', content: 'compacted summary' },
+            { role: 'assistant', content: 'noted' },
+            { role: 'user', content: [{ type: 'text', text: 'replay' }, inlineImage(64)] },
+          ],
+        }),
+      })),
+      (error) => error?.status === 413
+        && error?.code === 'IMAGE_BUDGET_EXCEEDED'
+        && /64 bytes of inline images/.test(error.message),
+    )
+    assert.equal(acp.stats.live, 1)
+
+    const retry = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'image-soft-replay',
+      payload: payload({
+        messages: [
+          { role: 'user', content: 'compacted summary' },
+          { role: 'assistant', content: 'noted' },
+          { role: 'user', content: 'after soft replay rejection' },
+        ],
+      }),
+    }))
+    assert.equal(retry.status, 200)
+    assert.match(await retry.text(), /ok:turn=2/)
+    assert.equal(acp.stats.live, 1)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('toPromptBlocks enforces combined maxTotalBytes and the 20-image default cap', () => {
+  assert.throws(
+    () => toPromptBlocks(
+      [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(500) }, inlineImage(200)] }],
+      { maxBytes: 1000, maxImages: 10, maxImageBytes: 1000, maxTotalBytes: 600 },
+    ),
+    (error) => error?.status === 413
+      && error?.code === 'IMAGE_BUDGET_EXCEEDED'
+      && /prompt budget/.test(error.message),
+  )
+
+  const twentyOne = Array.from({ length: 21 }, () => inlineImage(4))
+  assert.throws(
+    () => toPromptBlocks([{ role: 'user', content: twentyOne }]),
+    (error) => error?.status === 413
+      && error?.code === 'IMAGE_BUDGET_EXCEEDED'
+      && /21 inline images, above the 20-image budget/.test(error.message),
+  )
+})
+
 test('ACP parks a client tool call and resumes with its result', async () => {
   const acp = bridge({ relayAfterMs: 30_000 })
   try {

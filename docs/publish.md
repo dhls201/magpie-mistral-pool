@@ -11,7 +11,7 @@
 | npm 名 | `@solary/magpie-mistral-pool`，版本 `0.2.0`（**尚未发布，可选通道**；当前以 GitHub 分发） |
 | Magpie 插件名 | `Mistral Vibe (honest)`；provider `mistral-vibe`（第二条入口 `mistral-vibe-api`） |
 | 已就绪 | 中英双 README（`README.md` / `README.en.md`）、MIT LICENSE、`magpie.*` 元数据、CI（ubuntu/windows/macos × node 20/22/24）、`v0.1.0`–`v0.2.0` 的 tag 与 Release（最新 `v0.2.0`） |
-| 已验证 | `node --test` 167/167（进程自行退出）；`npm pack --dry-run` 21 文件 / 79.0 kB，不含 `docs/`、`test/`、`fixtures/`、`scripts/`、实验 JSON；CI 三平台 × node 20/22/24 共 9 个 job 全绿 |
+| 已验证 | `node --test` 170/170（进程自行退出）；`npm pack --dry-run` 21 文件 / 79.8 kB，不含 `docs/`、`test/`、`fixtures/`、`scripts/`、实验 JSON；CI 三平台 × node 20/22/24 共 9 个 job 全绿 |
 | 待完成 | Discover 收录（topic 已加，等 `tagged` cron 下一次跑到）、市场 `registry.json` 精编 entry（可选） |
 
 ## 1. 推到 GitHub（已完成）
@@ -128,10 +128,10 @@ Discover 页读的是社区市场仓 `D:\workspaceAI\plugins` 的 `dist` 分支�
 
 ## 6. 发版前检查清单
 
-- `node --test` 167/167 通过（全部打本地 mock，不耗额度）。
-- `npm pack --dry-run` 的 16 个文件里没有 `docs/`、`test/`、`fixtures/`、`scripts/`、`billing-probe-*.json`、`1201-billing*.json`、`.tmp-shot*.png`。
+- `node --test` 170/170 通过（全部打本地 mock，不耗额度）。
+- `npm pack --dry-run` 的 21 个文件里没有 `docs/`、`test/`、`fixtures/`、`scripts/`、`billing-probe-*.json`、`1201-billing*.json`、`.tmp-shot*.png`。
 - `git status` 干净；`git log -p` 里没有密钥、`VIBE_HOME` 缓存。
 - 两个 README 互链有效，徽章 URL 与 `repository` / `homepage` / `bugs` 都指向真实地址。
 - `package.json` 的 `version` 与 tag 一致。
-- 2026-12-01 账期重置前，`mistral-vibe-api`（`engine: direct`）只做静态加载与面板展示，不进任何路由组。
+- 2026-12-01 账期重置与归因实测已完成：`mistral-vibe-api`（`engine: direct`）可按需恢复进路由组（仅消耗 `$30` 池）。
 

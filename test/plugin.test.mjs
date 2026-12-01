@@ -530,6 +530,71 @@ test('a cached ACP loader reopens after its bridge is evicted', async () => {
   }
 })
 
+test('a single-sided billing 401 keeps the warm ACP bridge and whoami cache intact', async () => {
+  let whoamiCalls = 0
+  let budgetUnauthorized = false
+  const vibeHome = join(tmpdir(), `magpie-plugin-partial-vibe-${process.pid}-${Date.now()}`)
+  const sessionsDir = join(tmpdir(), `magpie-plugin-partial-sess-${process.pid}-${Date.now()}`)
+  const state = mockServer({ planType: 'CHAT' })
+  const fetchImpl = async (input, init) => {
+    const url = new URL(typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input))
+    if (url.pathname === '/api/vibe/whoami') whoamiCalls += 1
+    if (budgetUnauthorized && url.pathname === '/v1/billing/budget') {
+      return json({ error: 'unauthorized' }, 401)
+    }
+    return state.fetchImpl(input, init)
+  }
+  const hooks = await server({}, optionsFor(state, {
+    engine: 'acp',
+    whoamiRetryMs: 60_000,
+    vibeAcpPath: process.execPath,
+    vibeAcpArgs: [fake],
+    sourceVibeHome: vibeHome,
+    sessionsDir,
+    proxyUrl: 'none',
+    fetch: fetchImpl,
+  }))
+  try {
+    await hooks.provider.models({ models: {} }, { auth: { key: KEY } })
+    assert.equal(whoamiCalls, 1)
+
+    const loader = await hooks.auth.loader(async () => ({ type: 'api', key: KEY }))
+    const chat = (text) => loader.fetch('https://api.mistral.ai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-session-id': 'partial-401' },
+      body: JSON.stringify({
+        model: 'mistral-medium-latest',
+        messages: [{ role: 'user', content: text }],
+      }),
+    })
+
+    const first = await chat('hello')
+    assert.equal(first.status, 200)
+    assert.match(await first.text(), /ok:turn=1/)
+
+    budgetUnauthorized = true
+    const partial = await hooks.auth.usage(async () => ({ type: 'api', key: KEY }))
+    assert.equal(partial.signIn, undefined)
+    assert.match(partial.error, /budget read was rejected \(401\)/)
+
+    await hooks.provider.models({ models: {} }, { auth: { key: KEY } })
+    assert.equal(whoamiCalls, 1)
+
+    const second = await chat('still warm')
+    assert.equal(second.status, 200)
+    assert.match(await second.text(), /ok:turn=2/)
+  } finally {
+    await hooks.close()
+    for (const dir of [vibeHome, sessionsDir]) {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {
+        // the bridge may still be releasing a Windows file handle
+      }
+    }
+  }
+})
+
 test('createAcpFetch rethrows a caller abort but keeps internal errors as JSON', async () => {
   const aborted = new Error('aborted')
   aborted.code = 'ABORTED'
