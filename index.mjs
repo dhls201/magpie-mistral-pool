@@ -24,7 +24,6 @@
 // It does not spoof a client fingerprint, simulate whoami/managed-config
 // handshakes, pool keys, or expose its own /v1 endpoints. Those are Magpie's.
 
-import { createHash, randomBytes } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import {
   PROVIDER,
@@ -50,229 +49,38 @@ import {
   usageFromBilling,
 } from './src/billing.mjs'
 import { createTransport } from './src/transport.mjs'
-import { createAcpBridge } from './src/acp/runtime.mjs'
-import { isVibeAcpAvailable, resolveVibeAcp } from './src/acp/config.mjs'
+import { isVibeAcpAvailable } from './src/acp/config.mjs'
 import { resolveProxy } from './src/proxy.mjs'
+import {
+  POLL_EVERY_MS,
+  DEFAULT_SIGN_IN_UA,
+  rateLimitWaitMs,
+  startSignIn,
+  pollSignIn,
+  exchangeSignIn,
+  authorizeWithOAuth,
+} from './src/signin.mjs'
+import {
+  ACP_FALLBACK_COOLDOWN_MS,
+  ACP_MAX_COOLDOWN_MS,
+  ACP_POOL_STATE_TTL_MS,
+  ACP_PROBE_TTL_MS,
+  ACP_QUOTA_PROBE_GAP_MS,
+  classifyAcpError,
+  createAcpFetch,
+  createAutoFetch,
+  jsonErrorResponse,
+  modelFromBody,
+  resolveEngine,
+} from './src/auto.mjs'
+import { createBridgePool, probeCliInstalled } from './src/acp/pool.mjs'
 
-const POLL_EVERY_MS = 3_000
-const RATE_LIMIT_MAX_WAIT_MS = 30_000
-const POLL_429_MAX_ATTEMPTS = 6
-const EXCHANGE_MAX_ATTEMPTS = 6
-const SIGN_IN_TTL_MS = 10 * 60 * 1_000
 const KEY_TYPE_TTL_MS = 10 * 60 * 1_000
-const WORKSPACE_NOT_ELIGIBLE_CODE = 9004
-// auto mode: how long a 402 keeps us off vibe-acp before retrying it, how long
-// a single 402 may pin us there at most, and how fresh a billing snapshot has
-// to be before it is allowed to route a request on its own.
-const ACP_FALLBACK_COOLDOWN_MS = 5 * 60 * 1_000
-const ACP_MAX_COOLDOWN_MS = 6 * 60 * 60 * 1_000
-const ACP_POOL_STATE_TTL_MS = 5 * 60 * 1_000
-const ACP_PROBE_TTL_MS = 60 * 1_000
-const ACP_QUOTA_PROBE_GAP_MS = 60 * 1_000
-// A chat body above this size is handed to the engine as-is: buffering it would
-// cost more memory than the routing decision is worth, and a one-shot stream
-// that big cannot be replayed on the other engine anyway.
-const MAX_MATERIALIZE_BYTES = 32 * 1024 * 1024
-// The control plane (sign-in, poll, exchange, whoami) expects the CLI's own
-// user agent. Chat requests never carry one. options.signInUserAgent and
-// options.userAgent win over this default.
-const DEFAULT_SIGN_IN_UA = 'mistral-client-python/Mistral-Vibe/3.1.5'
+
 // The side-by-side direct entry keeps its documented name; any further direct
 // entry appends its provider id so two ids never render the same label.
 const API_PROVIDER = `${PROVIDER}-api`
-const CHAT_PATH = /\/chat\/completions(?:\?|$)/i
-
 const keyOf = (auth) => auth?.key || auth?.access || ''
-
-const sleep = (ms, signal) =>
-  new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    const onAbort = () => {
-      clearTimeout(timer)
-      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
-    }
-    if (signal?.aborted) onAbort()
-    else signal?.addEventListener('abort', onAbort, { once: true })
-  })
-
-// ---- the browser sign-in (vibe's setup/auth/http_browser_sign_in_gateway) ----
-
-const newVerifier = () => randomBytes(48).toString('base64url')
-const challengeOf = (verifier) => createHash('sha256').update(verifier).digest('base64url')
-
-function rateLimitWaitMs(response, previousMs = 0, baseMs = POLL_EVERY_MS) {
-  const raw = response?.headers?.get?.('retry-after')?.trim()
-  if (raw) {
-    const seconds = Number(raw)
-    if (Number.isFinite(seconds)) {
-      if (seconds > 0) return Math.min(Math.ceil(seconds * 1_000), RATE_LIMIT_MAX_WAIT_MS)
-    } else {
-      const at = Date.parse(raw)
-      if (Number.isFinite(at)) {
-        const delta = at - Date.now()
-        if (delta > 0) return Math.min(delta, RATE_LIMIT_MAX_WAIT_MS)
-      }
-    }
-  }
-  return Math.min(Math.max(previousMs * 2, baseMs * 2), RATE_LIMIT_MAX_WAIT_MS)
-}
-
-async function readErrorInfo(response) {
-  try {
-    const text = await response.text()
-    if (!text) return { errorCode: undefined, detail: '' }
-    try {
-      const body = JSON.parse(text)
-      let detail = ''
-      for (const field of ['detail', 'message', 'error']) {
-        if (typeof body?.[field] === 'string' && body[field].trim()) {
-          detail = body[field].trim().slice(0, 200)
-          break
-        }
-      }
-      return { errorCode: body?.error_code, detail }
-    } catch {
-      return { errorCode: undefined, detail: text.trim().slice(0, 200) }
-    }
-  } catch {
-    return { errorCode: undefined, detail: '' }
-  }
-}
-
-function signInHeaders(ctx, extra = {}) {
-  const headers = { accept: 'application/json', ...extra }
-  // Only the control plane gets an identity: the CLI's own user agent by
-  // default, always overridable through options.signInUserAgent / userAgent.
-  // Chat requests stay untouched (no fingerprint is invented for them).
-  const agent = ctx.userAgent || DEFAULT_SIGN_IN_UA
-  if (agent) headers['user-agent'] = agent
-  return headers
-}
-
-async function startSignIn(ctx, signal) {
-  const codeVerifier = newVerifier()
-  const response = await ctx.fetch(`${ctx.consoleApi}/vibe/sign-in`, {
-    method: 'POST',
-    headers: signInHeaders(ctx, { 'content-type': 'application/json' }),
-    body: JSON.stringify({
-      code_challenge: challengeOf(codeVerifier),
-      code_challenge_method: 'S256',
-    }),
-    signal,
-  })
-  if (!response.ok) {
-    const { detail } = await readErrorInfo(response)
-    const suffix = response.status === 429 ? ' (rate-limited; switch proxy node or wait before trying again)' : ''
-    throw new Error(`Mistral sign-in could not start (${response.status}${detail ? `: ${detail}` : ''})${suffix}`)
-  }
-  const data = await response.json()
-  if (!data?.process_id || !data?.sign_in_url || !data?.poll_url) {
-    throw new Error('Mistral sign-in answered an unexpected payload')
-  }
-  return {
-    process_id: data.process_id,
-    sign_in_url: data.sign_in_url,
-    poll_url: data.poll_url,
-    expires_at: data.expires_at,
-    code_verifier: codeVerifier,
-  }
-}
-
-async function pollSignIn(ctx, pollUrl, signal) {
-  const response = await ctx.fetch(pollUrl, { headers: signInHeaders(ctx), signal })
-  if (response.status === 410) {
-    await response.body?.cancel?.().catch(() => {})
-    return { status: 'expired' }
-  }
-  if (response.status === 429) {
-    const { detail } = await readErrorInfo(response)
-    const cfRay = response.headers?.get?.('cf-ray') || ''
-    return { status: 'rate_limited', response, detail, cfRay }
-  }
-  if (!response.ok) {
-    const { detail } = await readErrorInfo(response)
-    const error = new Error(`Mistral sign-in poll answered ${response.status}${detail ? `: ${detail}` : ''}`)
-    error.status = response.status
-    throw error
-  }
-  return await response.json()
-}
-
-async function exchangeSignIn(ctx, processId, exchangeToken, codeVerifier, signal, deadline, log) {
-  const url = `${ctx.consoleApi}/vibe/sign-in/${encodeURIComponent(processId)}/exchange`
-  const payload = JSON.stringify({ exchange_token: exchangeToken, code_verifier: codeVerifier })
-  let wait = 0
-  let lastStatus = 0
-  let lastDetail = ''
-
-  for (let attempt = 1; attempt <= EXCHANGE_MAX_ATTEMPTS; attempt += 1) {
-    let response
-    try {
-      response = await ctx.fetch(url, {
-        method: 'POST',
-        headers: signInHeaders(ctx, { 'content-type': 'application/json' }),
-        body: payload,
-        signal,
-      })
-    } catch (error) {
-      if (signal?.aborted || attempt >= EXCHANGE_MAX_ATTEMPTS) throw error
-      wait = Math.min(Math.max(wait * 2, ctx.pollEveryMs), RATE_LIMIT_MAX_WAIT_MS)
-      const remaining = deadline - Date.now()
-      if (remaining <= 0) throw error
-      const waitMs = Math.min(wait, remaining)
-      log?.('warn', `sign-in exchange network error (${attempt}/${EXCHANGE_MAX_ATTEMPTS}) wait=${waitMs}ms: ${error?.message ?? error}`)
-      await sleep(waitMs, signal)
-      continue
-    }
-
-    if (response.ok) {
-      const data = await response.json()
-      if (!data?.api_key) throw new Error('Mistral sign-in exchange returned no API key')
-      return data.api_key
-    }
-
-    const { errorCode, detail } = await readErrorInfo(response)
-    lastStatus = response.status
-    lastDetail = detail
-    if (response.status === 403 && errorCode === WORKSPACE_NOT_ELIGIBLE_CODE) {
-      throw new Error('Current Mistral workspace is not eligible for Mistral Vibe; sign in again and select another workspace')
-    }
-
-    const retryable = response.status === 429 || response.status === 502 || response.status === 503 || response.status === 504
-    if (!retryable || attempt >= EXCHANGE_MAX_ATTEMPTS) {
-      throw new Error(`Mistral sign-in exchange failed (${response.status}${detail ? `: ${detail}` : ''})`)
-    }
-
-    wait = response.status === 429
-      ? rateLimitWaitMs(response, wait, ctx.pollEveryMs)
-      : Math.min(Math.max(wait * 2, ctx.pollEveryMs), RATE_LIMIT_MAX_WAIT_MS)
-    const remaining = deadline - Date.now()
-    if (remaining <= 0) {
-      throw new Error(`Mistral sign-in exchange failed (${lastStatus}${lastDetail ? `: ${lastDetail}` : ''})`)
-    }
-    const waitMs = Math.min(wait, remaining)
-    const cfRay = response.headers?.get?.('cf-ray') || ''
-    log?.('warn', `sign-in exchange ${response.status} (${attempt}/${EXCHANGE_MAX_ATTEMPTS}) wait=${waitMs}ms${cfRay ? ` cf-ray=${cfRay}` : ''}${detail ? ` detail=${detail}` : ''}`)
-    await sleep(waitMs, signal)
-  }
-
-  throw new Error(`Mistral sign-in exchange failed (${lastStatus || 'unknown'}${lastDetail ? `: ${lastDetail}` : ''})`)
-}
-
-async function whoamiOf(ctx, key) {
-  const response = await ctx.fetch(`${ctx.consoleApi}/vibe/whoami`, {
-    headers: signInHeaders(ctx, { authorization: `Bearer ${key}` }),
-    signal: AbortSignal.timeout(8_000),
-  })
-  if (!response.ok) {
-    await response.body?.cancel?.().catch?.(() => {})
-    return null
-  }
-  return await response.json().catch(() => null)
-}
 
 // ---- one request, signed and normalized ----
 
@@ -309,325 +117,6 @@ function createPluginFetch({ key, options, transport }) {
       sendInit.duplex = 'half'
     }
     return transport.fetch(url, sendInit)
-  }
-}
-
-function resolveEngine(value) {
-  const normalized = String(value ?? '').trim().toLowerCase()
-  if (normalized === 'acp') return 'acp'
-  if (normalized === 'direct') return 'direct'
-  return 'auto'
-}
-
-/** The `model` field of a chat body, or '' when the body is not JSON. */
-function modelFromBody(body) {
-  let text = ''
-  if (typeof body === 'string') {
-    text = body
-  } else if (body instanceof Uint8Array) {
-    try {
-      text = new TextDecoder().decode(body)
-    } catch {
-      return ''
-    }
-  } else if (body instanceof ArrayBuffer) {
-    try {
-      text = new TextDecoder().decode(new Uint8Array(body))
-    } catch {
-      return ''
-    }
-  }
-  if (!text) return ''
-  try {
-    const parsed = JSON.parse(text)
-    return typeof parsed?.model === 'string' ? parsed.model : ''
-  } catch {
-    return ''
-  }
-}
-
-function jsonErrorResponse(error, overrideStatus) {
-  const status = overrideStatus ?? (Number(error?.status) >= 400 ? Number(error.status) : 500)
-  return new Response(JSON.stringify({
-    error: {
-      message: error?.message ?? String(error),
-      type: error?.code ?? 'provider_error',
-      code: error?.code ?? 'provider_error',
-    },
-  }), {
-    status,
-    headers: { 'content-type': 'application/json; charset=utf-8' },
-  })
-}
-
-const NULL_BODY_STATUS = new Set([101, 204, 205, 304])
-
-/** Copy a response, adding which engine actually served it. */
-function tagEngine(response, engine) {
-  try {
-    if (!response || NULL_BODY_STATUS.has(response.status)) return response
-    const headers = new Headers(response.headers)
-    headers.set('x-magpie-engine', engine)
-    return new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers,
-    })
-  } catch {
-    return response
-  }
-}
-
-const ACP_UNAVAILABLE_CODES = new Set(['ACP_UNAVAILABLE', 'CLI_NOT_FOUND', 'ENOENT', 'EACCES'])
-// Codes whose HTTP status already says what happened. Guessing from their text
-// would silence an honest 400/413/429 into a quota answer: a "replay budget"
-// overflow must not read as a spent allowance, and a rate limit must never
-// spend the other pool.
-const ACP_PASSTHROUGH_CODES = new Set([
-  'REPLAY_OVERFLOW',
-  'CONTEXT_WINDOW',
-  'REFUSAL',
-  'BAD_REQUEST',
-  'RATE_LIMIT',
-  'TIMEOUT',
-  'EMPTY_RESPONSE',
-  'MAX_SESSIONS',
-  'ABORTED',
-])
-const QUOTA_HINTS = /quota|insufficient|credit|billing|budget|exhaust|payment|402/i
-const AUTH_HINTS = /unauthori[sz]ed|invalid[_ ]?api[_ ]?key|forbidden|401/i
-
-/**
- * Split the ACP layer's `AUTH_OR_QUOTA` into the two things it hides: a dead
- * key (never cooled down, the bridge is dropped instead) and a spent allowance
- * (cool down and let the direct engine take over). Everything the ACP layer has
- * already labelled keeps its own status: only an unlabelled error may be read
- * from its wording.
- */
-function classifyAcpError(error) {
-  const status = Number(error?.status)
-  const code = String(error?.code ?? '')
-  const message = String(error?.message ?? '')
-  // AUTH_OR_QUOTA (JSON-RPC -32000) always carries status 402, so the blanket
-  // 402 test below would swallow a dead key and cool ACP down for nothing. Read
-  // the message first: 401 / invalid-key wording is an auth failure, not a
-  // spent allowance.
-  if (code === 'AUTH_OR_QUOTA') {
-    if (AUTH_HINTS.test(message) && !QUOTA_HINTS.test(message)) return 'auth'
-    return 'quota'
-  }
-  // A local limit (oversized replay, full context window, refusal, rate limit)
-  // belongs to the caller; falling back would spend the other pool on it.
-  if (ACP_PASSTHROUGH_CODES.has(code)) return 'other'
-  if (status === 402 || code === 'QUOTA') return 'quota'
-  if (status === 401 || code === 'AUTH_INVALID' || code === 'AUTH') return 'auth'
-  if (ACP_UNAVAILABLE_CODES.has(code)) return 'unavailable'
-  // Any other 4xx already means what it says.
-  if (status >= 400 && status < 500) return 'other'
-  if (QUOTA_HINTS.test(message)) return 'quota'
-  if (AUTH_HINTS.test(message)) return 'auth'
-  return 'other'
-}
-
-/**
- * Send one request to the ACP engine.
- *
- * No HTTP wrapping happens here: typed errors stay typed (499 abort, 402 quota,
- * 500 CLI_NOT_FOUND) so the caller can decide whether to fall back. The bridge
- * is resolved per call, never captured, so a bridge recycled by its idle TTL or
- * by an LRU eviction cannot leave a dead `fetch` behind.
- */
-async function sendViaAcp({ input, init = {}, getBridge, onFallback }) {
-  const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
-  const url = request ? request.url : String(input)
-  const method = init.method ?? request?.method ?? 'POST'
-  let body = init.body
-  if (body === undefined && request && method !== 'GET' && method !== 'HEAD') {
-    body = await request.clone().arrayBuffer()
-  }
-  const sendInit = {
-    ...init,
-    method,
-    body,
-    headers: init.headers ?? request?.headers,
-    signal: init.signal ?? request?.signal,
-  }
-  if (!CHAT_PATH.test(url)) return onFallback(url, sendInit)
-  const bridge = await getBridge()
-  if (!bridge || typeof bridge.fetch !== 'function') {
-    const error = new Error('No live ACP bridge is available')
-    error.code = 'ACP_UNAVAILABLE'
-    throw error
-  }
-  return await bridge.fetch(url, sendInit)
-}
-
-function createAcpFetch({ bridge, getBridge, fallback }) {
-  const resolveBridge = getBridge ?? (typeof bridge === 'function' ? bridge : () => bridge)
-  return async function acpFetch(input, init = {}) {
-    const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
-    // Read the caller's own signal up front: a caller-initiated abort must keep
-    // rejecting like the direct engine, never be flattened into a 499 JSON body
-    // (a bare AbortError from an internal controller still becomes JSON).
-    const activeSignal = init.signal ?? request?.signal
-    try {
-      return await sendViaAcp({ input, init, getBridge: resolveBridge, onFallback: fallback })
-    } catch (error) {
-      if (activeSignal?.aborted) throw error
-      return jsonErrorResponse(error)
-    }
-  }
-}
-
-/**
- * `engine: "auto"`: try the official vibe-acp child ($300 Monthly Vibe), and
- * fall back to the direct Platform API path ($30 credits) whenever ACP cannot
- * take the request. The same buffered body is reused, so a fallback never
- * replays a consumed stream.
- *
- * `canFallback: () => false` is the escape hatch: a chat request then runs on
- * vibe-acp or fails, and never reaches the $30 pool.
- */
-function createAutoFetch({
-  getBridge,
-  directFetch,
-  shouldUseDirect,
-  canFallback,
-  onQuotaExhausted,
-  onUnavailable,
-  onAuthInvalid,
-  onSuccess,
-  log,
-}) {
-  return async function autoFetch(input, init = {}) {
-    const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
-    const url = request ? request.url : String(input)
-    const method = init.method ?? request?.method ?? 'POST'
-    const headers = init.headers ?? request?.headers
-    const activeSignal = init.signal ?? request?.signal
-    // `reason` is only ever a log string: the request always leaves with the
-    // buffered `sendInit`, never with the reason itself.
-    const tagDirect = (reason) => {
-      if (reason) log?.('debug', `engine auto: ${reason}; using Platform API credits`)
-      return Promise.resolve(directFetch(url, sendInit)).then((response) => tagEngine(response, 'direct'))
-    }
-    // A caller that switched the fallback off never lets a chat request reach
-    // the Platform API, not even for a body too large to buffer or a 402.
-    const fallbackBlocked = () => canFallback?.() === false
-
-    let body = init.body
-    let replayable = true
-    if (body === undefined && request && method !== 'GET' && method !== 'HEAD') {
-      const declared = Number(request.headers.get('content-length'))
-      if (Number.isFinite(declared) && declared > MAX_MATERIALIZE_BYTES) {
-        replayable = false
-        body = request.body ?? undefined
-      } else {
-        body = await request.clone().arrayBuffer()
-        if (body.byteLength > MAX_MATERIALIZE_BYTES) {
-          replayable = false
-          body = request.body ?? undefined
-        }
-      }
-    } else if (body && typeof body === 'object' && typeof body.getReader === 'function') {
-      // A stream with no trustworthy length: tee it so the branch we do not
-      // read stays available for a fallback.
-      const [buffered, spare] = body.tee()
-      const reader = buffered.getReader()
-      const chunks = []
-      let total = 0
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        total += value.byteLength
-        if (total > MAX_MATERIALIZE_BYTES) break
-        chunks.push(value)
-      }
-      if (total > MAX_MATERIALIZE_BYTES) {
-        replayable = false
-        await reader.cancel().catch(() => {})
-        body = spare
-      } else {
-        const merged = new Uint8Array(total)
-        let offset = 0
-        for (const chunk of chunks) {
-          merged.set(chunk, offset)
-          offset += chunk.byteLength
-        }
-        body = merged
-        Promise.resolve(spare.cancel?.()).catch(() => {})
-      }
-    }
-
-    const sendInit = { ...init, method, headers, signal: activeSignal, body }
-    if (
-      body &&
-      typeof body === 'object' &&
-      typeof body.getReader === 'function' &&
-      sendInit.duplex === undefined
-    ) {
-      sendInit.duplex = 'half'
-    }
-
-    // Anything that is not a chat completion (model lists, probes) belongs to
-    // the direct engine: it still leaves with the buffered body above.
-    if (!CHAT_PATH.test(url)) {
-      return Promise.resolve(directFetch(url, sendInit)).then((response) => tagEngine(response, 'direct'))
-    }
-
-    if (!replayable) {
-      // Too big to buffer: only the direct engine can stream it through, and it
-      // must not be re-sent anywhere else afterwards. With the fallback switched
-      // off the stream still belongs to ACP, which reads it once itself.
-      if (!fallbackBlocked()) return tagDirect('request body above the buffering limit')
-    }
-
-    const model = modelFromBody(body)
-    const directReason = shouldUseDirect?.({ model }) || ''
-    if (directReason) return tagDirect(directReason)
-
-    const directAfterAcp = (detail) => {
-      log?.('warn', `engine auto: vibe-acp cannot serve this request (${detail}); using Platform API credits`)
-      return tagDirect()
-    }
-    // Fallback switched off: hand the typed ACP error back instead of spending
-    // the other pool.
-    const afterAcp = (detail) => (fallbackBlocked() ? null : directAfterAcp(detail))
-
-    let response
-    try {
-      const bridge = await getBridge()
-      if (!bridge || typeof bridge.fetch !== 'function') {
-        const error = new Error('No live ACP bridge is available')
-        error.code = 'ACP_UNAVAILABLE'
-        throw error
-      }
-      response = await bridge.fetch(url, sendInit)
-    } catch (error) {
-      if (activeSignal?.aborted) throw error
-      const kind = classifyAcpError(error)
-      if (kind === 'unavailable') {
-        onUnavailable?.(error)
-        return afterAcp(String(error?.code ?? error?.message ?? error)) ?? jsonErrorResponse(error)
-      }
-      if (kind === 'quota') {
-        onQuotaExhausted?.(error)
-        return afterAcp(String(error?.message ?? error)) ?? jsonErrorResponse(error)
-      }
-      if (kind === 'auth') {
-        onAuthInvalid?.(error)
-      }
-      return jsonErrorResponse(error)
-    }
-
-    if (response?.status === 402) {
-      await response.body?.cancel?.().catch?.(() => {})
-      const quotaError = { status: 402, code: 'QUOTA', message: 'ACP answered 402' }
-      onQuotaExhausted?.(quotaError)
-      return afterAcp('402 from the Vibe pool') ?? jsonErrorResponse(quotaError)
-    }
-    onSuccess?.()
-    return tagEngine(response, 'acp')
   }
 }
 
@@ -805,68 +294,18 @@ export async function server(input = {}, options = {}) {
       .catch(() => {})
   }
 
-  const acpBridges = new Map()
+  // One bridge pool per entry: a key keeps its vibe-acp child tree until it
+  // idles out or another key needs the slot.
   const maxBridges = Number(options.maxBridges) > 0 ? Number(options.maxBridges) : 4
   const bridgeTtlMs = options.bridgeTtlMs === 0 || options.bridgeTtlMs === false
     ? 0
     : (Number(options.bridgeTtlMs) > 0 ? Number(options.bridgeTtlMs) : 30 * 60_000)
-  const isBridgeBusy = (bridge) => (
-    typeof bridge.isBusy === 'function'
-      ? bridge.isBusy()
-      : bridge.stats.activeRequests > 0
-        || [...bridge.conversations.values()].some((conv) =>
-          conv.turn?.pendingCalls.size > 0
-          || (conv.turn && !conv.turn.settled && !conv.turn.finished))
-  )
-  let bridgeTimer
-  const stopBridgeTimer = () => {
-    if (bridgeTimer) {
-      clearInterval(bridgeTimer)
-      bridgeTimer = undefined
-    }
-  }
-  const evictBridge = (key) => {
-    const bridge = acpBridges.get(key)
-    if (!bridge) return
-    acpBridges.delete(key)
-    try {
-      Promise.resolve(bridge.dispose?.()).catch(() => {})
-    } catch {
-      // dispose already gone
-    }
-    if (acpBridges.size === 0) stopBridgeTimer()
-  }
-  const ensureBridgeTimer = () => {
-    if (bridgeTtlMs <= 0 || bridgeTimer || acpBridges.size === 0) return
-    bridgeTimer = setInterval(() => {
-      const now = Date.now()
-      for (const [key, bridge] of [...acpBridges.entries()]) {
-        const live = bridge.stats?.live ?? 0
-        if (!isBridgeBusy(bridge) && live === 0 && now - (bridge.lastUsed ?? 0) > bridgeTtlMs) {
-          evictBridge(key)
-        }
-      }
-      if (acpBridges.size === 0) stopBridgeTimer()
-    }, 60_000)
-    bridgeTimer.unref?.()
-  }
-  const acpFor = (key) => {
-    const existing = acpBridges.get(key)
-    if (existing) {
-      acpBridges.delete(key)
-      acpBridges.set(key, existing)
-      return existing
-    }
-    if (acpBridges.size >= maxBridges) {
-      for (const candidateKey of [...acpBridges.keys()]) {
-        const candidate = acpBridges.get(candidateKey)
-        if (!candidate || isBridgeBusy(candidate)) continue
-        evictBridge(candidateKey)
-        if (acpBridges.size < maxBridges) break
-      }
-    }
-    const bridge = createAcpBridge({
-      apiKey: key,
+  const bridgePool = createBridgePool({
+    maxBridges,
+    bridgeTtlMs,
+    // The child inherits the proxy this plugin already resolved, never a
+    // second guess at the environment or the system settings.
+    resolveBridgeOptions: () => ({
       options: {
         ...options,
         proxyUrl: resolvedProxy.proxy ?? 'none',
@@ -874,37 +313,12 @@ export async function server(input = {}, options = {}) {
         isDebug: () => readBoolOption('acp_debug', options.debug),
       },
       log,
-    })
-    acpBridges.set(key, bridge)
-    ensureBridgeTimer()
-    return bridge
-  }
-
-  const probeCliInstalled = () => new Promise((resolve) => {
-    const binary = resolveVibeAcp(options.vibeAcpPath)
-    const baseArgs = Array.isArray(options.vibeAcpArgs) ? options.vibeAcpArgs.map(String) : []
-    let child
-    try {
-      const isCmdShim = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)
-      child = spawn(binary, [...baseArgs, '--version'], { windowsHide: true, shell: isCmdShim, stdio: 'ignore' })
-    } catch {
-      resolve(false)
-      return
-    }
-    let settled = false
-    const timer = setTimeout(() => {
-      try { child.kill('SIGKILL') } catch {}
-      done(false)
-    }, 5_000)
-    timer.unref?.()
-    const done = (ok) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolve(ok)
-    }
-    child.once('error', () => done(false))
-    child.once('exit', (code) => done(code === 0))
+    }),
+  })
+  const { acpFor, evictBridge } = bridgePool
+  const probeAcp = () => probeCliInstalled({
+    vibeAcpPath: options.vibeAcpPath,
+    vibeAcpArgs: options.vibeAcpArgs,
   })
 
   // auto only: the escape hatch for users who never want the $30 pool touched.
@@ -945,7 +359,7 @@ export async function server(input = {}, options = {}) {
     ? {
         name: 'vibe-acp',
         manual: 'Install Mistral Vibe CLI: uv tool install --python 3.14 mistral-vibe (or set options.vibeAcpPath)',
-        installed: () => probeCliInstalled(),
+        installed: () => probeAcp(),
         install: async ({ signal } = {}) => {
           await new Promise((resolve, reject) => {
             const childEnv = { ...process.env }
@@ -989,7 +403,7 @@ export async function server(input = {}, options = {}) {
               else reject(new Error(`uv tool install exited with ${code}; install the Mistral Vibe CLI manually`))
             })
           })
-          const ok = await probeCliInstalled()
+          const ok = await probeAcp()
           if (!ok) throw new Error('vibe-acp still not detected after install; see the manual instructions')
           // A CLI that just landed must be usable immediately: drop both the
           // "not available" cooldown and the cached probe answer.
@@ -1034,127 +448,7 @@ export async function server(input = {}, options = {}) {
           type: 'oauth',
           label: 'Sign in with Mistral (browser)',
           labels: { zh: '浏览器登录 Mistral' },
-          authorize: async (_inputs, { signal } = {}) => {
-            let started
-            try {
-              started = await startSignIn(signInCtx, signal)
-            } catch (error) {
-              log('error', error?.message ?? String(error))
-              throw error
-            }
-            log('info', `sign-in started process=${started.process_id}`)
-            return {
-              url: started.sign_in_url,
-              instructions: 'Sign in to your Mistral account on the page that opens. The sign-in finishes here by itself.',
-              method: 'auto',
-              callback: async (_code, { signal: callbackSignal } = {}) => {
-                const active = callbackSignal ?? (signal?.aborted ? undefined : signal)
-                const deadline = Date.parse(started.expires_at) || Date.now() + SIGN_IN_TTL_MS
-                let rateWait = 0
-                let rate429 = 0
-                let pollFailures = 0
-                let loggedPending = false
-
-                for (;;) {
-                  if (Date.now() > deadline) {
-                    log('warn', `sign-in timed out process=${started.process_id}`)
-                    return { type: 'failed', error: 'The sign-in timed out; start it again' }
-                  }
-
-                  let result
-                  try {
-                    result = await pollSignIn(signInCtx, started.poll_url, active)
-                  } catch (error) {
-                    if (active?.aborted) throw error
-                    pollFailures += 1
-                    log('warn', `sign-in poll error (${pollFailures}) status=${error?.status ?? 'net'}: ${error?.message ?? error}`)
-                    if (Date.now() > deadline) return { type: 'failed', error: `Sign-in poll failed: ${error?.message ?? error}` }
-                    if (error?.status >= 400 && error?.status < 500 && error?.status !== 408 && pollFailures >= 3) {
-                      return { type: 'failed', error: `Sign-in poll failed: ${error?.message ?? error}` }
-                    }
-                    const wait = Math.min(signInCtx.pollEveryMs * Math.min(pollFailures, 4), RATE_LIMIT_MAX_WAIT_MS)
-                    const remaining = deadline - Date.now()
-                    if (remaining <= 0) return { type: 'failed', error: `Sign-in poll failed: ${error?.message ?? error}` }
-                    await sleep(Math.min(wait, remaining), active)
-                    continue
-                  }
-
-                  if (result?.status === 'rate_limited') {
-                    rate429 += 1
-                    rateWait = rateLimitWaitMs(result.response, rateWait, signInCtx.pollEveryMs)
-                    const remaining = deadline - Date.now()
-                    const waitMs = Math.min(rateWait, Math.max(0, remaining))
-                    log('warn', `sign-in poll 429 (${rate429}/${POLL_429_MAX_ATTEMPTS}) wait=${waitMs}ms${result.cfRay ? ` cf-ray=${result.cfRay}` : ''}${result.detail ? ` detail=${result.detail}` : ''}`)
-                    if (rate429 >= POLL_429_MAX_ATTEMPTS) {
-                      return {
-                        type: 'failed',
-                        error: `Sign-in poll rate-limited (429${result.detail ? `: ${result.detail}` : ''}): switch proxy node or wait before retrying`,
-                      }
-                    }
-                    if (remaining <= 0) return { type: 'failed', error: 'The sign-in timed out; start it again' }
-                    await sleep(waitMs, active)
-                    continue
-                  }
-
-                  rateWait = 0
-                  rate429 = 0
-                  pollFailures = 0
-
-                  if (result?.status === 'completed') {
-                    if (!result.exchange_token) {
-                      return { type: 'failed', error: 'Mistral sign-in completed without exchange token' }
-                    }
-                    log('info', `sign-in poll completed process=${started.process_id}; exchanging token`)
-                    try {
-                      const key = await exchangeSignIn(
-                        signInCtx,
-                        started.process_id,
-                        result.exchange_token,
-                        started.code_verifier,
-                        active,
-                        deadline,
-                        log,
-                      )
-                      const who = await whoamiOf(signInCtx, key).catch(() => null)
-                      log('info', `sign-in succeeded process=${started.process_id} plan=${who?.plan_name ?? 'unknown'}`)
-                      const out = {
-                        type: 'success',
-                        key,
-                        metadata: { plan: who?.plan_name, vibeEntitlement: who?.has_paid_vibe_entitlement },
-                      }
-                      if (who?.customer_id != null) out.accountId = String(who.customer_id)
-                      return out
-                    } catch (error) {
-                      if (active?.aborted) throw error
-                      log('error', `sign-in exchange failed process=${started.process_id}: ${error?.message ?? error}`)
-                      return { type: 'failed', error: `Sign-in exchange failed: ${error?.message ?? error}` }
-                    }
-                  }
-
-                  if (result?.status === 'expired') {
-                    log('warn', `sign-in expired process=${started.process_id}`)
-                    return { type: 'failed', error: 'The sign-in expired; start it again' }
-                  }
-                  if (result?.status === 'denied') {
-                    log('warn', `sign-in denied process=${started.process_id}`)
-                    return { type: 'failed', error: result.message || 'The sign-in was denied' }
-                  }
-                  if (result?.status === 'error') {
-                    log('warn', `sign-in error process=${started.process_id}: ${result.message ?? 'unknown'}`)
-                    return { type: 'failed', error: result.message || 'The sign-in failed' }
-                  }
-                  if (!loggedPending) {
-                    loggedPending = true
-                    log('info', `sign-in waiting for browser authorization process=${started.process_id}`)
-                  }
-
-                  const remaining = deadline - Date.now()
-                  if (remaining <= 0) return { type: 'failed', error: 'The sign-in timed out; start it again' }
-                  await sleep(Math.min(signInCtx.pollEveryMs, remaining), active)
-                }
-              },
-            }
-          },
+          authorize: async (_inputs, { signal } = {}) => authorizeWithOAuth({ ctx: signInCtx, log, signal }),
         },
         {
           type: 'api',
@@ -1292,12 +586,7 @@ export async function server(input = {}, options = {}) {
      * process nor a temp directory behind.
      */
     async close() {
-      stopBridgeTimer()
-      const bridges = [...acpBridges.values()]
-      acpBridges.clear()
-      await Promise.all(bridges.map((bridge) => Promise.resolve()
-        .then(() => bridge.dispose?.())
-        .catch(() => {})))
+      await bridgePool.closeAll()
     },
 
     async 'chat.headers'(chatInput, output) {
