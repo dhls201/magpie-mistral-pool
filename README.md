@@ -16,7 +16,7 @@
 | `acp` | 官方 `vibe-acp` 子进程（ACP + 本机 MCP 回桥） | 官方产品路径，计 **$300 Monthly Vibe 额度** |
 | `direct` | 插件自己，走 OpenAI Chat Completions | 2026-12-01 起，非 Mistral 产品的调用计 **$30 Platform API 额度** |
 
-三者暴露同一份 Vibe surface 模型表，并在用量卡里同时展示计划的两本账。`auto` 下每条响应带 `x-magpie-engine: acp`\|`direct`，一眼能看出这轮到底是谁付的钱。
+三者暴露同一份 Vibe surface 模型表，并在用量卡里同时展示计划的两本账。插件确实会在自己返回的响应上标注 `x-magpie-engine: acp`\|`direct`，**但经 Magpie 网关调用时这个头会被网关重建丢弃**——客户端只看得到 `x-magpie-model` 与 `x-magpie-provider`。想确认某轮是谁付的钱，看 `app.log`：出现 `engine auto: ... using Platform API credits` 就是回落到 **$30 Platform API 额度**，没有这行就是 `vibe-acp` 的 **$300 Vibe 池**；面板里打开「输出 ACP 调试日志」（`acp_debug`）后，走 ACP 成功还会多打一条 `engine auto: served by vibe-acp`。再配合用量卡两本账的增量即可交叉确认。
 
 Provider id：`mistral-vibe`，与 Magpie 内置的 `mistral` API key provider 相互独立。
 
@@ -123,7 +123,7 @@ vibe-acp --version
 
 | 选项 | 默认 | 作用 |
 | --- | --- | --- |
-| `debug` | `false` | 打印 `vibe-acp` stderr 与重放/取消原因（`acp` 模式下也可用面板的 `ACP debug` 开关） |
+| `debug` | `false` | 打印 `vibe-acp` stderr、重放/取消原因与 `auto` 每轮的路由结果（等价于面板「输出 ACP 调试日志」`acp_debug` 开关） |
 | `disableAcpFallback` | `false` | `auto` 专用：永不回落直连，ACP 不可用（未装 CLI / 402 / 额度冷却）或请求体超过 32 MiB 不可回放时直接报错，绝不消耗 `$30` API 额度（面板同名开关实时生效） |
 | `acpFallbackCooldownMs` | 300000 | `auto` 下 ACP 报 402 后的基础冷却；后台计费核对会把冷却延长到 `min(reset_at, 6 h)` |
 | `defaultModel` | `mistral-medium-latest` | 请求没带 `model` 时的兜底模型（`acp` 引擎） |

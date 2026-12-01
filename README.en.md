@@ -16,7 +16,7 @@ Put a **Mistral account's Vibe allowance** behind [magpie](https://github.com/ye
 | `acp` | the official `vibe-acp` child (ACP plus a loopback MCP bridge) | the official product path, counted against the **$300 Monthly Vibe allowance** |
 | `direct` | the plugin itself, over OpenAI Chat Completions | from 2026-12-01, calls from non-Mistral products count against the **$30 Platform API allowance** |
 
-All three expose the same Vibe-surface model list and show both pools on the usage card. Under `auto` every response carries `x-magpie-engine: acp` or `direct`, so you can always tell which pool paid.
+All three expose the same Vibe-surface model list and show both pools on the usage card. The plugin does stamp its own responses with `x-magpie-engine: acp` or `direct`, but **the Magpie gateway rebuilds responses and drops that header** — clients only ever see `x-magpie-model` and `x-magpie-provider`. To find out which pool paid for a turn, read `app.log`: a line matching `engine auto: ... using Platform API credits` means the request fell back to the **$30 Platform API credits**; without it the turn ran on the `vibe-acp` **$300 Vibe pool**. With the panel's "Log ACP debug output" toggle (`acp_debug`) on, a successful ACP turn also logs `engine auto: served by vibe-acp`. Cross-check the deltas on the two usage-card pools to confirm.
 
 Provider id: `mistral-vibe`, independent of Magpie's built-in `mistral` API-key provider.
 
@@ -125,7 +125,7 @@ The options below only matter in specific situations; put them in the same entry
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `debug` | `false` | log `vibe-acp` stderr plus replay/cancel reasons (also the panel's `ACP debug` toggle under `acp`) |
+| `debug` | `false` | log `vibe-acp` stderr, replay/cancel reasons and each `auto` routing decision (same as the panel's `acp_debug` toggle) |
 | `disableAcpFallback` | `false` | `auto` only: never fall back to direct. When ACP cannot run (missing CLI, 402, quota cooldown) or a request body above 32 MiB cannot be replayed, the request fails instead of spending the `$30` API pool (the panel toggle of the same name applies live) |
 | `acpFallbackCooldownMs` | 300000 | `auto` only: base cooldown after ACP answers 402; the background billing check may extend it to `min(reset_at, 6 h)` |
 | `defaultModel` | `mistral-medium-latest` | fallback model when the request carries none (`acp` engine) |
