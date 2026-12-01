@@ -1057,6 +1057,32 @@ test('cmdShimArgv hands a Windows .cmd shim to cmd.exe without splitting its pat
   assert.equal(exe.windowsVerbatimArguments, false)
 })
 
+test('cmdShimArgv quotes cmd metacharacters and refuses cmd variable expansion', () => {
+  const shim = cmdShimArgv('C:\\tools\\vibe-acp.cmd', ['--cfg', 'C:/p&q'], {
+    platform: 'win32',
+    comspec: 'cmd.exe',
+  })
+  // An unquoted "&" would end the command line there, so the whole argument
+  // has to keep its own pair of quotes.
+  assert.ok(shim.argv[3].includes('"C:/p&q"'), shim.argv[3])
+  for (const meta of ['|', '<', '>', '^', '(', ')']) {
+    const withMeta = cmdShimArgv('C:\\tools\\vibe-acp.cmd', ['a' + meta + 'b'], {
+      platform: 'win32',
+      comspec: 'cmd.exe',
+    })
+    assert.ok(withMeta.argv[3].includes('"a' + meta + 'b"'), withMeta.argv[3])
+  }
+  // cmd expands %NAME% before the shim runs, even inside double quotes, so
+  // there is no verbatim form: refuse rather than silently reshape the value.
+  assert.throws(
+    () => cmdShimArgv('C:\\tools\\vibe-acp.cmd', ['--cfg', 'C:/%TEMP%/x.json'], { platform: 'win32', comspec: 'cmd.exe' }),
+    /cmd variable/,
+  )
+  // A lone percent is not a variable reference and still passes through.
+  const percent = cmdShimArgv('C:\\tools\\vibe-acp.cmd', ['50%'], { platform: 'win32', comspec: 'cmd.exe' })
+  assert.ok(percent.argv[3].includes('50%'), percent.argv[3])
+})
+
 test('pruneSessionsDir drops aged and surplus session entries but keeps the root', async () => {
   const dir = join(tmpdir(), `magpie-prune-${process.pid}-${Date.now()}`)
   rmSync(dir, { recursive: true, force: true })
