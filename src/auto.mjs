@@ -208,15 +208,19 @@ export function createAutoFetch({
   log,
 }) {
   // The ACP success path is the quiet one, so it only speaks up when the
-  // acp_debug toggle is on: logs stay readable for everyone else.
+  // acp_debug toggle is on: logs stay readable for everyone else. Default to
+  // quiet so a caller that forgets to pass `isDebug` never leaks debug lines;
+  // accept both the boolean and the function form, matching AcpBridge.
   const logDebug = (message) => {
-    let enabled = true
+    let enabled = false
     if (typeof isDebug === 'function') {
       try {
         enabled = isDebug() === true
       } catch {
         enabled = false
       }
+    } else {
+      enabled = isDebug === true
     }
     if (enabled) log?.('debug', message)
   }
@@ -341,16 +345,24 @@ export function createAutoFetch({
       return jsonErrorResponse(error)
     }
 
+    // Defensive / mocks: a real AcpBridge.fetch throws AcpError instead of
+    // returning an error status, so this only trips when a mock (or a future
+    // bridge) hands back a 402 Response.
     if (response?.status === 402) {
       await response.body?.cancel?.().catch?.(() => {})
       const quotaError = { status: 402, code: 'QUOTA', message: 'ACP answered 402' }
       onQuotaExhausted?.(quotaError)
       return afterAcp('402 from the Vibe pool') ?? jsonErrorResponse(quotaError)
     }
-    onSuccess?.()
-    // Settles the "which pool paid?" question without digging into billing:
-    // the absence of the warn line above plus this line both point at ACP.
-    logDebug('engine auto: served by vibe-acp')
+    // Only a genuine success (2xx/3xx) clears the cooldown and records the
+    // "served by vibe-acp" line; a 4xx/5xx Response must not be reported as a win.
+    const status = Number(response?.status)
+    if (response && status >= 200 && status < 400) {
+      onSuccess?.()
+      // Settles the "which pool paid?" question without digging into billing:
+      // the absence of the warn line above plus this line both point at ACP.
+      logDebug('engine auto: served by vibe-acp')
+    }
     return tagEngine(response, 'acp')
   }
 }

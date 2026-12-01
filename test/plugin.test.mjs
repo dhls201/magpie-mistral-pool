@@ -1012,6 +1012,43 @@ test('createAutoFetch says when ACP served the request, and only under ACP debug
   assert.deepEqual(await run(() => false), [])
 })
 
+const runAutoQuiet = async (overrides) => {
+  const logs = []
+  const fetchAuto = autoFetchFor({
+    log: (level, message) => logs.push(level + ': ' + message),
+    ...overrides,
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(response.headers.get('x-magpie-engine'), 'acp')
+  return logs
+}
+
+test('createAutoFetch stays quiet when isDebug is omitted', async () => {
+  // Default is quiet: a caller that forgets isDebug must not spam debug logs.
+  assert.deepEqual(await runAutoQuiet({}), [])
+})
+
+test('createAutoFetch accepts the boolean isDebug form', async () => {
+  assert.deepEqual(await runAutoQuiet({ isDebug: false }), [])
+  assert.deepEqual(await runAutoQuiet({ isDebug: true }), ['debug: engine auto: served by vibe-acp'])
+})
+
+test('createAutoFetch does not report a non-402 error Response as a success', async () => {
+  let succeeded = 0
+  const logs = []
+  const fetchAuto = autoFetchFor({
+    getBridge: () => ({ fetch: async () => new Response('boom', { status: 500 }) }),
+    onSuccess: () => { succeeded += 1 },
+    isDebug: () => true,
+    log: (level, message) => logs.push(level + ': ' + message),
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(response.status, 500)
+  assert.equal(response.headers.get('x-magpie-engine'), 'acp')
+  assert.equal(succeeded, 0)
+  assert.deepEqual(logs, [])
+})
+
 test('createAutoFetch falls back on a 402 response and cools the pool down', async () => {
   let cooled = 0
   const fetchAuto = autoFetchFor({
