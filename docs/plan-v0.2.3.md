@@ -106,6 +106,32 @@ if (response && status >= 200 && status < 400) {
 
 风险：极低；不影响默认 `.exe` 与 POSIX 路径。
 
+### N7（P1，已实证真 Bug；来自 PR #2 / `bca8d2b`）回收被遗弃的「客户端工具」会话 — `src/acp/runtime.mjs` / `src/acp/turn.mjs`
+
+现状：ACP 子进程调用工具时会 `turn.park()` 并把调用记入 `pendingCalls`，再以 OpenAI `tool_calls`（`finish_reason: tool_calls`）交给客户端，**等客户端在下一次请求里用 `role: tool` 消息回传结果**（`#deliverToolResults`）。一旦客户端取消 / 崩溃 / 换会话，`pendingCalls` 永不清空，而旧代码里：
+- `#sweep()`：`if (conv.turn?.pendingCalls.size > 0) continue` —— 这类会话**永不按 TTL 回收**；
+- `#evictIdle()`：同样 `continue` —— 槽位打满且全是 parked 会话时返回 `false`，`#open()` 抛 `MAX_SESSIONS 503`。
+
+后果：每个被遗弃的 park 永久占用一个 `maxSessions` 槽位并常驻子进程 + 临时目录；攒满 8 个后所有新会话全部 503，直到重启宿主。同时 `isBusy()`（`runtime.mjs:114`）因 `pendingCalls` 非空恒为 `true`，令上层 `src/acp/pool.mjs` 的空闲桥 TTL/LRU 也无法回收该桥，泄漏进一步放大。
+
+本机实证（`main` / v0.2.2，`maxSessions: 1`）：park 一个会话后不回传结果，随后 3 次新会话请求全部 `MAX_SESSIONS 503`，parked 会话始终 `alive`。→ **确认是 Bug。**
+
+改法（采用 PR #2 `bca8d2b`，单提交、基于 `2c52023`；`review/pr-2` 分支已拉取）：
+- `turn.park()` 后由 `turn.issue(call)` 统一写入 `pendingCalls` 并打点 `parkedAt`；
+- `#sweep()` 对被遗弃 park 超过 `parkedTtlMs`（默认 30 min）的会话 `#reclaimParked()` 并 `conversations.delete()`；
+- `#evictIdle()` 在无空闲会话时，可淘汰「超过 `parkedEvictAfterMs`（默认 5 min）宽限期、parked 最久」的会话；空闲会话仍优先淘汰；
+- 新增选项 `parkedTtlMs` / `parkedEvictAfterMs` / `sweepIntervalMs`，README 中英同步。
+
+验证：PR 分支 `review/pr-2` 全量 `npm test` **177/177** 通过（新增 `test/acp-parked.test.mjs` 5 条：压力下回收并重放迟到结果、淘汰最久 parked、优先淘汰空闲、sweep 释放 child 的 stream=false/true 两例）。
+
+合并方式：`git cherry-pick -x bca8d2b` 到 `main`（保留作者与来源）；与 N1–N6 无文件冲突（N1/N5 在 `src/auto.mjs`、N6 在 `src/acp/config.mjs`、其余为文档）。
+
+需注意 / 建议补强（不阻塞）：
+- 默认 `parkedEvictAfterMs = 5 min` 只在「槽位打满」时才可能淘汰真正长跑（>5 min）的工具会话，会丢温热状态并走一次冷重放（README 已说明）；担心误伤可调大默认或按需配置。`parkedTtlMs`（30 min）与 `bridgeTtlMs`（30 min）对齐。
+- 补 1 条测试（施工时）：**新鲜 park（未过宽限）在满员时不得被淘汰**，应仍抛 `MAX_SESSIONS 503`，锁死「保护正在跑的工具」语义。
+- **勿改**：`#evictIdle` 回收后**不要** `conversations.delete()`——既有空闲会话淘汰本来就不删 key（仅 `#reset`，靠 `sessionTtlMs` 由 `#sweep()` 彻底清），且 PR 单测持有原 `conv` 对象引用、断言迟到请求复用该对象重建 `conv.child`；原「顺手对齐」建议作废，保持现状正确。
+- 纯样式（可不动）：`DEFAULT_SWEEP_MS` 的 import 未按字母序（`runtime.mjs:56` 在 `DEFAULT_RELAY_MS` 之前）。
+
 ---
 
 ## 3. 12/1 实测 Bug 收集区（施工前填满）
@@ -168,10 +194,10 @@ node scripts/billing-probe.mjs snapshot
 
 ## 4. 发版门槛（Definition of Done）
 
-1. `npm test` 全绿，用例数 ≥ 172 + 本版新增（以实际新增用例数为准，覆盖 N1 / N5 / N6，当前预计 `175`）。
+1. `npm test` 全绿，用例数 ≥ 172 + 本版新增（以实际新增用例数为准，覆盖 N1 / N5 / N6 / N7，当前预计 `181`：基线 172 + PR #2 自带 5 + N1 补 2 + N5 补 1 + N7 补「新鲜 park 不淘汰」1）。
 2. `npm pack --dry-run` 只含运行所需文件（约 21 个），不含 `docs/`、`test/`、`fixtures/`、`scripts/`、实验 JSON。
 3. CI 三平台（ubuntu / windows / macos）× node 20/22/24 **9/9 绿**。
-4. 文档同步：`README.md`、`README.en.md`（同步涵盖 N2 口径收窄、N3 `debug` 依赖注记与 **N6 `.cmd`/`.bat` 参数加引号说明**）、`docs/release-notes-v0.2.3.md`、`docs/publish.md`（版本号/测试计数/打包体积/tag 范围）。
+4. 文档同步：`README.md`、`README.en.md`（同步涵盖 N2 口径收窄、N3 `debug` 依赖注记、**N6 `.cmd`/`.bat` 参数加引号说明**与 **N7 的 `parkedTtlMs`/`parkedEvictAfterMs`/`sweepIntervalMs` 选项**，随 cherry-pick 一并带入）、`docs/release-notes-v0.2.3.md`、`docs/publish.md`（版本号/测试计数/打包体积/tag 范围）。
 5. `package.json` 与 `package-lock.json`（`:3`、`:9`）版本号一致，均为 `0.2.3`。
 6. tag `v0.2.3`（annotated）推送 + GitHub Release 正文取自 `docs/release-notes-v0.2.3.md`。
 7. 真机验证一次：`magpie plugin update` 后安装副本为 `0.2.3`，并在 `app.log` 看到符合预期的路由判定。
@@ -182,10 +208,11 @@ node scripts/billing-probe.mjs snapshot
 
 1. `fix: keep the auto success log quiet unless acp_debug asks for it`（N1 + N5 的 `status < 400` 成功日志守卫）
 2. `fix: quote cmd batch separators in quoteCommandLine`（N6：经 `cmdShimArgv` 暴露；`;,=` 与空串转义 + `test/acp.test.mjs:1068` 扩展 + README 同步）
-3. `docs: scope the engine verdict to auto chat requests`（N2 + N3 的 README 注记；若 N3 实证发现宿主过滤 `debug`，改为独立 `fix:` 把 `tagDirect` 提至 `info`）
-4. `docs: archive the 0.1.10 and 0.2.0 plans`（N4）
-5. 每个新收集的 12/1 P0/P1 bug 一条独立 `fix:` 提交（便于 `git revert` 单点回退）
-6. `chore: release 0.2.3`（版本号 + release notes + publish.md）
+3. `fix(acp): reclaim abandoned client-tool sessions`（N7：直接 `git cherry-pick -x bca8d2b`；落地后补 1 条「新鲜 park 不被淘汰」用例）
+4. `docs: scope the engine verdict to auto chat requests`（N2 + N3 的 README 注记；若 N3 实证发现宿主过滤 `debug`，改为独立 `fix:` 把 `tagDirect` 提至 `info`）
+5. `docs: archive the 0.1.10 and 0.2.0 plans`（N4）
+6. 每个新收集的 12/1 P0/P1 bug 一条独立 `fix:` 提交（便于 `git revert` 单点回退）
+7. `chore: release 0.2.3`（版本号 + release notes + publish.md）
 
 ---
 
@@ -193,7 +220,8 @@ node scripts/billing-probe.mjs snapshot
 
 1. **N1（已拍板）**：`logDebug` 缺省改为 `false`，且支持布尔与函数两种形态（与 `#debugEnabled()` 一致）。
 2. **N3（已拍板，带实证闸门）**：先按方案 A（保持现有日志级别与 `acp_debug` 控制范围，README 明注判据依赖 `app.log` 保留 `debug` 级）；施工中按 N3「施工前/中加一步实证」验证，若宿主静默过滤未门控的 `debug`，则切换方案 C（`tagDirect` 路由回落判定提到 `info`）并拆独立 `fix:` 提交。
-3. **版本节奏（已拍板）**：若实测出现 P0，立即单独抢先发 `0.2.3`（其余非阻断项顺延 `0.2.4`）；无 P0 则等收集齐反馈连同 N1–N6 一次合入 `0.2.3`。
+3. **版本节奏（已拍板）**：若实测出现 P0，立即单独抢先发 `0.2.3`（其余非阻断项顺延 `0.2.4`）；无 P0 则等收集齐反馈连同 N1–N7 一次合入 `0.2.3`。
 4. **N5（已拍板）**：保留 `402 Response` 防御分支并注明 `defensive / mocks`，同时将 `onSuccess` 与 `logDebug('engine auto: served by vibe-acp')` 收到 `status < 400` 守卫内。
 5. **N6（已实证 P1）**：`CMD_SYNTAX` 扩为 `;` `,` `=`，空串参数也加引号；同步 `README.md` / `README.en.md` 与 `test/acp.test.mjs:1068`。
+6. **N7（已实证 P1，来自 PR #2）**：采用 `bca8d2b`（parked 会话 30 min 回收 + 满员时 5 min 宽限淘汰），以 `git cherry-pick -x bca8d2b` 合入，与 N1–N6 一并进 `0.2.3`。
 
