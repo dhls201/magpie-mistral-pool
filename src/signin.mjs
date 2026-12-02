@@ -42,7 +42,9 @@ export function rateLimitWaitMs(response, previousMs = 0, baseMs = POLL_EVERY_MS
   if (raw) {
     const seconds = Number(raw)
     if (Number.isFinite(seconds)) {
-      if (seconds > 0) return Math.min(Math.ceil(seconds * 1_000), RATE_LIMIT_MAX_WAIT_MS)
+      // A malformed proxy can send a fractional value (e.g. "0.001"); floor the
+      // wait at one second so the poll loop never tight-spins on a bogus hint.
+      if (seconds > 0) return Math.min(Math.max(Math.ceil(seconds * 1_000), 1_000), RATE_LIMIT_MAX_WAIT_MS)
     } else {
       const at = Date.parse(raw)
       if (Number.isFinite(at)) {
@@ -67,7 +69,13 @@ export async function readErrorInfo(response) {
           break
         }
       }
-      return { errorCode: body?.error_code, detail }
+      // Coerce a numeric error_code string ("9004") to a number so the strict
+      // `=== WORKSPACE_NOT_ELIGIBLE_CODE` check in exchangeSignIn still matches;
+      // leave undefined/non-numeric values untouched.
+      const rawCode = body?.error_code
+      const numeric = typeof rawCode === 'number' || (typeof rawCode === 'string' && rawCode.trim() !== '')
+      const errorCode = numeric && Number.isFinite(Number(rawCode)) ? Number(rawCode) : rawCode
+      return { errorCode, detail }
     } catch {
       return { errorCode: undefined, detail: text.trim().slice(0, 200) }
     }
