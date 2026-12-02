@@ -67,6 +67,38 @@ import {
   waitFor,
 } from './turn.mjs'
 
+// 3.1.5 reports session-cumulative totals in both the streamed `_meta` and
+// PromptResponse.usage; 3.2.0 keeps `_meta` cumulative but makes the prompt
+// result a per-turn delta. A field-wise maximum keeps the cumulative source in
+// both cases, while still letting a late 3.1.5 result supply a final value the
+// last usage_update missed. `#takeTurnUsage` then differences that cumulative
+// snapshot exactly as before.
+function mergeUsage(streamed, result) {
+  if (!streamed) return result
+  if (!result) return streamed
+  const max = (left, right) => {
+    const a = Number(left)
+    const b = Number(right)
+    if (!Number.isFinite(a)) return Number.isFinite(b) ? b : left
+    if (!Number.isFinite(b)) return a
+    return Math.max(a, b)
+  }
+  return {
+    inputTokens: max(
+      streamed.inputTokens ?? streamed.promptTokens,
+      result.inputTokens ?? result.promptTokens,
+    ),
+    outputTokens: max(
+      streamed.outputTokens ?? streamed.completionTokens,
+      result.outputTokens ?? result.completionTokens,
+    ),
+    cachedReadTokens: max(
+      streamed.cachedReadTokens ?? streamed.cachedTokens,
+      result.cachedReadTokens ?? result.cachedTokens,
+    ),
+  }
+}
+
 export class AcpBridge {
   constructor({ apiKey, options = {}, log } = {}) {
     this.apiKey = apiKey
@@ -872,7 +904,11 @@ export class AcpBridge {
         } else if (event.kind === 'done') {
           turn.finished = true
           const reason = event.result?.stopReason ?? 'end_turn'
-          const finalUsage = this.#takeTurnUsage(conv, turn, event.result?.usage ?? turn.usage)
+          const finalUsage = this.#takeTurnUsage(
+            conv,
+            turn,
+            mergeUsage(turn.usage, event.result?.usage),
+          )
           const finishReason = reason === 'max_tokens' ? 'length' : 'stop'
           yield sse(chunk({ id, model, delta: {}, finishReason, usage: usageOf(finalUsage) }))
           yield 'data: [DONE]\n\n'
@@ -919,7 +955,7 @@ export class AcpBridge {
         return { text, reasoning, toolCalls, park: true, usage: this.#takeTurnUsage(conv, turn, turn.usage) }
       } else if (event.kind === 'done') {
         turn.finished = true
-        usage = this.#takeTurnUsage(conv, turn, event.result?.usage ?? turn.usage)
+        usage = this.#takeTurnUsage(conv, turn, mergeUsage(turn.usage, event.result?.usage))
         return { text, reasoning, toolCalls, park: false, usage }
       } else if (event.kind === 'error') {
         return { error: event.error }

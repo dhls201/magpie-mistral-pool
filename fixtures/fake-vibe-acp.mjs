@@ -204,6 +204,54 @@ async function prompt(rpcId, params) {
     return
   }
 
+  if (text.includes('TRIGGER_USAGE_320')) {
+    // vibe-acp 3.2.0: streamed _meta stays session-cumulative, while the
+    // PromptResponse.usage below is only this turn's delta.
+    cumulative.input += 40000
+    cumulative.output += 1000
+    cumulative.cached += 35000
+    cumulative.steps += 1
+    notifyUsage(40000)
+    notify('session/update', {
+      sessionId: 'fake-session',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `usage320:turn=${turn}` } },
+    })
+    send({
+      id: rpcId,
+      result: {
+        stopReason: 'end_turn',
+        usage: { inputTokens: 40000, outputTokens: 1000, cachedReadTokens: 35000 },
+      },
+    })
+    return
+  }
+
+  if (text.includes('TRIGGER_LATE_RESULT')) {
+    // vibe-acp 3.1.5: the last usage_update can lag the prompt result, so the
+    // result carries the higher (still cumulative) final total.
+    cumulative.input += 40000
+    cumulative.output += 1000
+    cumulative.cached += 35000
+    cumulative.steps += 1
+    notifyUsage(40000)
+    notify('session/update', {
+      sessionId: 'fake-session',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `late:turn=${turn}` } },
+    })
+    send({
+      id: rpcId,
+      result: {
+        stopReason: 'end_turn',
+        usage: {
+          inputTokens: cumulative.input + 500,
+          outputTokens: cumulative.output + 100,
+          cachedReadTokens: cumulative.cached + 200,
+        },
+      },
+    })
+    return
+  }
+
   if (text.includes('TRIGGER_CUMULATIVE')) {
     // Mimic vibe-acp: _meta.promptTokens/cachedTokens and PromptResponse.usage
     // are session-lifetime cumulative totals, `used` is the live context size.

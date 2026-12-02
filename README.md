@@ -69,6 +69,8 @@ uv tool install --python 3.14 mistral-vibe
 vibe-acp --version
 ```
 
+`vibe-acp` 3.1.5 与 3.2.0 都受支持。3.2.0 把 `PromptResponse.usage` 改成单回合增量，插件按流式累计 `_meta` 记账并兼容两种口径，升级 CLI 后不需要改配置。
+
 在 `plugins.json` 里选择它：
 
 ```jsonc

@@ -1188,6 +1188,42 @@ test('a flat cumulative usage snapshot reports zero after a known baseline', asy
   }
 })
 
+test('a vibe-acp 3.2.0 per-turn result is not subtracted twice', async () => {
+  const acp = bridge()
+  try {
+    const seen = []
+    for (const step of ['step one', 'step two']) {
+      const res = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+        session: 'usage-320-1',
+        payload: payload({ messages: [{ role: 'user', content: `TRIGGER_USAGE_320 ${step}` }], stream: false }),
+      }))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      seen.push(body.usage.prompt_tokens)
+    }
+    assert.deepEqual(seen, [40000, 40000])
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('a vibe-acp 3.1.5 result that outruns the last usage_update is not under-reported', async () => {
+  const acp = bridge()
+  try {
+    const res = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'late-result-1',
+      payload: payload({ messages: [{ role: 'user', content: 'TRIGGER_LATE_RESULT one' }], stream: false }),
+    }))
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.usage.prompt_tokens, 40500)
+    assert.equal(body.usage.completion_tokens, 1100)
+    assert.equal(body.usage.prompt_tokens_details.cached_tokens, 35200)
+  } finally {
+    await acp.dispose()
+  }
+})
+
 test('a single long turn reports only its incremental usage across parks', async () => {
   const acp = bridge({ relayAfterMs: 30_000 })
   try {

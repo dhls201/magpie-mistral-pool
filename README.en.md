@@ -71,6 +71,8 @@ uv tool install --python 3.14 mistral-vibe
 vibe-acp --version
 ```
 
+Both `vibe-acp` 3.1.5 and 3.2.0 are supported. 3.2.0 turns `PromptResponse.usage` into a per-turn delta; the bridge keeps its books on the cumulative streamed `_meta` and accepts either shape, so upgrading the CLI needs no config change.
+
 Select it in `plugins.json`:
 
 ```jsonc
