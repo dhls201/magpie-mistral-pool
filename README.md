@@ -16,7 +16,13 @@
 | `acp` | 官方 `vibe-acp` 子进程（ACP + 本机 MCP 回桥） | 官方产品路径，计 **$300 Monthly Vibe 额度** |
 | `direct` | 插件自己，走 OpenAI Chat Completions | 2026-12-01 起，非 Mistral 产品的调用计 **$30 Platform API 额度** |
 
-三者暴露同一份 Vibe surface 模型表，并在用量卡里同时展示计划的两本账。插件确实会在自己返回的响应上标注 `x-magpie-engine: acp`\|`direct`，**但经 Magpie 网关调用时这个头会被网关重建丢弃**——客户端只看得到 `x-magpie-model` 与 `x-magpie-provider`。想确认某轮是谁付的钱，看 `app.log`：**该判据仅对使用 `auto` 引擎的 `/chat/completions` 对话请求有效**——最近一条 `engine auto: serving via direct (Platform API credits; reason=…)` 的 `info`（路线切换时新增一条）或 `engine auto: ... using Platform API credits` 的回落 `warn` 表示 **$30 Platform API 额度**；最近一条 `engine auto: serving via acp (Monthly Vibe)` 表示 `vibe-acp` 的 **$300 Vibe 池**。模型列表 / 探测等非对话请求不计费、也不参与该判断；显式配了 `engine: "direct"`/`"acp"` 也不会打 `engine auto:` 日志。`acp-unavailable` 时还会额外打一条一次性 `warn`；打开「输出 ACP 调试日志」（`acp_debug`）后，走 ACP 成功仍会多打一条 `engine auto: served by vibe-acp`。再配合用量卡两本账的增量即可交叉确认。
+三者暴露同一份 Vibe surface 模型表，并在用量卡里同时展示计划的两本账。插件会在自己返回的响应上标注 `x-magpie-engine: acp`\|`direct`，**但经 Magpie 网关调用时这个头会被重建丢弃**，客户端只看得到 `x-magpie-model` 与 `x-magpie-provider`。判断某轮谁付钱只能看 `app.log`（仅对 `auto` 引擎的 `/chat/completions` 对话请求有效；模型列表/探测不参与，显式 `engine: "direct"`/`"acp"` 也不打 `engine auto:` 日志），且按 API key 去重、线路切换时才新增一条：
+
+- `info: engine auto: serving via acp (Monthly Vibe)`：本轮走 `vibe-acp` 的 **$300 Vibe 池**。打开 `acp_debug` 后，一条 ACP 流成功读完还会补一条 `served by vibe-acp`，中途失败则不会。
+- `info: engine auto: serving via direct (Platform API credits; reason=…)` 或 `warn: engine auto: … using Platform API credits`：本轮走 **$30 Platform API 额度**。`acp-unavailable` 时另有一次 `warn`，提示可用 `options.vibeAcpPath` 指定 CLI。
+- `warn: acp stream failed route=acp phase=… elapsed=… bytes=… chunks=… firstChunkMs=… code=… kind=… fatal=…`：ACP 流中途断开（响应头已发出 200，客户端看到 mid-reply）；用它区分首字前/流中失败，以及 `upstream-disconnect`/`timeout`/`context-window` 等原因。调用方主动取消不会打这条。
+
+再配合用量卡两本账的增量即可交叉确认。
 
 Provider id：`mistral-vibe`，与 Magpie 内置的 `mistral` API key provider 相互独立。
 

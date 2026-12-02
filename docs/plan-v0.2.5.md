@@ -330,3 +330,27 @@ PR #3 `fix(acp): reclaim orphaned turns whose consumer vanished` 基于 `d6d295d
   续命正常读完。
 
 结论：PR #3 修正版可随 v0.2.5 一并交付（cherry-pick 保留原作者 + 本次修正提交）。
+
+---
+
+## 10. 实施记录（2026-12-02，O1/O2 + noteRoute + README）
+
+按 §3/§7 落地观测项，不含行为变更（不重试、不改 wire protocol、不改计费判定）：
+
+1. **O1 ACP 流失败归因（`src/acp/runtime.mjs`）**：`#stream` 做 pass-through 计数
+   （`bytes`/`chunks`），错误出口按 `#isFatal` 与 `mapError` 打一条 `warn`：
+   `acp stream failed route=acp phase=… elapsed=…ms bytes=… chunks=… firstChunkMs=… code=… kind=… fatal=… compactionNearby=…`。
+   `kind` 只做诊断（`upstream-disconnect`/`timeout`/`context-window`/`child-closed`/码名），
+   不改变控制流；调用方取消（`signal.aborted` / `ABORTED`）不记。`Turn.producedAt` 记录首个
+   真实内容的时间，供 `firstChunkMs` 使用；`conv.lastCompactionAt` 来自 stderr 的 compaction 行，
+   只作“邻近”提示，不作因果证明。**每条失败流最多一条 warn。**
+2. **O2 不再把中途失败的 200 流当成功（`src/auto.mjs`）**：SSE 响应的
+   `onSuccess`/`served by vibe-acp`/`onRoute('acp')` 延迟到流干净关闭后再上报；中途失败不上报
+   served（详细 warn 由 ACP 层给出）。非 SSE（已完整）保持原即时上报，`x-magpie-engine` 头照旧设置。
+3. **noteRoute 多 key 去重（`src/auto.mjs` + `index.mjs`）**：抽出 `createRouteNotifier(log)`，
+   按 API key 去重“serving via …”结论，避免多账号交替时日志来回抖动；单 key 的线路切换仍各记一条。
+4. **README 判据精简（中英双语）**：把冗长的单段判据改为三条要点，并补充
+   `acp stream failed …` 的读法（`served by vibe-acp` 仅在 ACP 流成功读完时出现）。
+
+测试：`npm test` **220/220** 通过。新增用例覆盖：中途失败恰好一条归因 warn、abort 不记 warn、
+SSE 成功仅在关闭后上报 served、中途失败不报 served、`createRouteNotifier` 按 key 去重。
