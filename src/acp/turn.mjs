@@ -146,8 +146,11 @@ export class Turn {
     this.contextTokens = undefined
     this.steps = undefined
     this.aborted = false
-    // Orphan detection: when this turn was opened.
+    // Orphan detection needs two clocks: when the turn opened, and when it
+    // last made visible progress. A live stream can outlive startedAt, so the
+    // sweeper must not treat age alone as abandonment.
     this.startedAt = Date.now()
+    this.lastProgressAt = this.startedAt
   }
 
   park(name, args) {
@@ -165,10 +168,12 @@ export class Turn {
   issue(call) {
     this.pendingCalls.set(call.id, call)
     this.parkedAt = Date.now()
+    this.lastProgressAt = this.parkedAt
   }
 
   onUpdate(update) {
     if (!update || typeof update !== 'object') return
+    this.lastProgressAt = Date.now()
     const kind = update.sessionUpdate
     if (kind === 'usage_update') {
       const meta = update._meta && typeof update._meta === 'object' ? update._meta : {}
@@ -199,16 +204,19 @@ export class Turn {
 
   done(result) {
     this.settled = true
+    this.lastProgressAt = Date.now()
     this.events.push({ kind: 'done', result })
   }
 
   fail(error) {
     this.settled = true
+    this.lastProgressAt = Date.now()
     this.events.push({ kind: 'error', error })
   }
 
   abandon(reason) {
     this.aborted = true
+    this.lastProgressAt = Date.now()
     this.events.close()
     for (const call of this.calls.values()) {
       call.result.resolve({ content: [{ type: 'text', text: reason }], isError: true })

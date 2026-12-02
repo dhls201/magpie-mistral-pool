@@ -855,10 +855,19 @@ export class AcpBridge {
     const iterator = this.#chunks(turn, first, { id, model, signal, release, onFinish, conv })
     return new ReadableStream({
       pull: async (controller) => {
+        // A live consumer is the only clock this read loop has. Refresh on
+        // every pull and on every delivered chunk so a long but healthy stream
+        // never looks like an abandoned turn.
+        turn.lastProgressAt = Date.now()
+        conv.lastUsed = turn.lastProgressAt
         try {
           const { value, done } = await iterator.next()
           if (done) controller.close()
-          else controller.enqueue(encoder.encode(value))
+          else {
+            turn.lastProgressAt = Date.now()
+            conv.lastUsed = turn.lastProgressAt
+            controller.enqueue(encoder.encode(value))
+          }
         } catch (error) {
           controller.error(mapError(error))
         }
@@ -1059,8 +1068,16 @@ export class AcpBridge {
     const turn = conv.turn
     if (!turn || turn.pendingCalls.size > 0) return false
     if (turn.settled || turn.finished) return false
-    const limit = this.#orphanMs()
-    return now - (turn.startedAt ?? 0) > limit && now - conv.lastUsed > limit
+    // A produced turn is judged by the user's orphan budget; its live pull
+    // clock is what keeps a streaming turn alive. A turn still waiting for its
+    // first token gets the first-output budget plus a small grace, so the
+    // sweeper cannot fire just before the in-generator watchdog would have
+    // reported the real timeout.
+    const limit = turn.produced
+      ? this.#orphanMs()
+      : Math.max(this.#orphanMs(), this.#firstOutputMs() + 60_000)
+    const last = Math.max(Number(turn.lastProgressAt) || 0, Number(conv.lastUsed) || 0)
+    return now - last > limit
   }
 
   #maybePruneSessions() {

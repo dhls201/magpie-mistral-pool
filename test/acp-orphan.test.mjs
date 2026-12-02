@@ -45,6 +45,19 @@ const delay = (ms) => new Promise((resolve) => {
   timer.unref?.()
 })
 
+async function waitForGone(pid, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      process.kill(pid, 0)
+    } catch {
+      return true
+    }
+    if (Date.now() >= deadline) return false
+    await delay(50)
+  }
+}
+
 test('ACP reclaims an unsettled turn whose consumer vanished', async () => {
   const acp = bridge({ orphanTurnMs: 200 })
   try {
@@ -60,11 +73,12 @@ test('ACP reclaims an unsettled turn whose consumer vanished', async () => {
     // Age the turn and the conversation past the orphan limit, then let the
     // sweeper run.
     conv.turn.startedAt = Date.now() - 1_000
+    conv.turn.lastProgressAt = Date.now() - 1_000
     conv.lastUsed = Date.now() - 1_000
     await delay(300)
     assert.equal(conv.alive, false)
     assert.equal(conv.child, undefined)
-    assert.notEqual(child?.exitCode, null)
+    assert.equal(await waitForGone(child.pid), true)
     assert.equal(acp.stats.live, 0)
 
     // The bridge keeps serving: a new request opens a fresh child.
@@ -96,7 +110,7 @@ test('ACP keeps a young unsettled turn and a busy bridge working', async () => {
 })
 
 test('ACP evicts an orphaned frozen turn under session pressure', async () => {
-  const acp = bridge({ maxSessions: 1, orphanTurnMs: 200 })
+  const acp = bridge({ maxSessions: 1, orphanTurnMs: 200, sweepIntervalMs: 10_000 })
   try {
     const res = await chat(acp, 'pressure-1', { messages: [{ role: 'user', content: 'TRIGGER_SLOW IGNORE_CANCEL' }] })
     assert.equal(res.status, 200)
@@ -107,13 +121,46 @@ test('ACP evicts an orphaned frozen turn under session pressure', async () => {
     // full, the frozen turn is orphaned, so it must be evicted for the new
     // session instead of answering MAX_SESSIONS.
     conv.turn.startedAt = Date.now() - 1_000
+    conv.turn.lastProgressAt = Date.now() - 1_000
     conv.lastUsed = Date.now() - 1_000
+    // Let the stream's initial prefetch settle; without a consumer it stops
+    // pulling after the high-water mark, so the old clock stays old.
+    await delay(300)
     const next = await chat(acp, 'pressure-2')
     assert.equal(next.status, 200)
     assert.equal(conv.alive, false)
     assert.equal(acp.stats.live, 1)
     await res.body?.cancel?.().catch?.(() => {})
     await next.body?.cancel?.().catch?.(() => {})
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('ACP keeps an actively consumed stream past the orphan age', async () => {
+  const acp = bridge({ orphanTurnMs: 200, idleMs: 5_000, firstOutputMs: 5_000, sweepIntervalMs: 50 })
+  try {
+    const res = await chat(acp, 'live-stream', {
+      messages: [{ role: 'user', content: 'TRIGGER_STREAM' }],
+    })
+    assert.equal(res.status, 200)
+    const text = await res.text()
+    assert.match(text, /stream:/)
+    assert.equal(acp.stats.live, 1)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('ACP keeps a pre-first-token turn alive until its first-output budget', async () => {
+  const acp = bridge({ orphanTurnMs: 200, idleMs: 1_000, firstOutputMs: 1_000, sweepIntervalMs: 50 })
+  try {
+    const res = await chat(acp, 'late-first-token', {
+      messages: [{ role: 'user', content: 'TRIGGER_DELAYED' }],
+    })
+    assert.equal(res.status, 200)
+    const text = await res.text()
+    assert.match(text, /late:/)
   } finally {
     await acp.dispose()
   }

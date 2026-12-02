@@ -110,6 +110,29 @@ async function prompt(rpcId, params) {
     return
   }
 
+  if (text.includes('TRIGGER_STREAM')) {
+    cancelled = false
+    for (let index = 0; index < 30 && !cancelled; index += 1) {
+      notify('session/update', {
+        sessionId: 'fake-session',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `stream:${index} ` } },
+      })
+      await new Promise((resolve) => setTimeout(resolve, 40))
+    }
+    send({ id: rpcId, result: { stopReason: 'end_turn', usage: { inputTokens: 60, outputTokens: 30 } } })
+    return
+  }
+
+  if (text.includes('TRIGGER_DELAYED')) {
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    notify('session/update', {
+      sessionId: 'fake-session',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'late:first-token' } },
+    })
+    send({ id: rpcId, result: { stopReason: 'end_turn', usage: { inputTokens: 20, outputTokens: 3 } } })
+    return
+  }
+
   if (text.includes('TRIGGER_SLOW')) {
     const slowTurn = ++slowSeq
     const ignoreCancel = text.includes('IGNORE_CANCEL')
