@@ -52,8 +52,21 @@ export function modelFromBody(body) {
   }
 }
 
+// HTTP only registers 100-599, and 499 (nginx's "client closed request") is
+// unregistered. An abort has no standard status: 408 would falsely read as a
+// server timeout (nudging the user to tune timeouts and retry, which cannot
+// help), so surface a generic 500 and keep the real reason in the JSON `code`.
+// Any non-error status (1xx-3xx) is clamped into 4xx/5xx too: an "error
+// response" must never carry a success/redirect status.
+function normalizeErrorStatus(value) {
+  const status = Number(value)
+  if (!Number.isFinite(status) || status < 400 || status > 599 || status === 499) return 500
+  return status
+}
+
 export function jsonErrorResponse(error, overrideStatus) {
-  const status = overrideStatus ?? (Number(error?.status) >= 400 ? Number(error.status) : 500)
+  const raw = overrideStatus ?? (Number(error?.status) >= 400 ? Number(error.status) : 500)
+  const status = normalizeErrorStatus(raw)
   return new Response(JSON.stringify({
     error: {
       message: error?.message ?? String(error),
@@ -174,8 +187,8 @@ export function createAcpFetch({ bridge, getBridge, fallback }) {
   return async function acpFetch(input, init = {}) {
     const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
     // Read the caller's own signal up front: a caller-initiated abort must keep
-    // rejecting like the direct engine, never be flattened into a 499 JSON body
-    // (a bare AbortError from an internal controller still becomes JSON).
+    // rejecting like the direct engine, never be flattened into a JSON error body
+    // (a bare AbortError from an internal controller still becomes a 500 JSON body).
     const activeSignal = init.signal ?? request?.signal
     try {
       return await sendViaAcp({ input, init, getBridge: resolveBridge, onFallback: fallback })

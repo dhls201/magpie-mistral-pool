@@ -1209,7 +1209,7 @@ test('createAutoFetch rethrows a caller abort but keeps an internal abort as JSO
   )
 
   const internal = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
-  assert.equal(internal.status, 499)
+  assert.equal(internal.status, 500)
   assert.equal((await internal.json()).error.code, 'ABORTED')
 })
 
