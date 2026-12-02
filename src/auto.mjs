@@ -217,6 +217,7 @@ export function createAutoFetch({
   onUnavailable,
   onAuthInvalid,
   onSuccess,
+  onRoute,
   isDebug,
   log,
 }) {
@@ -237,6 +238,13 @@ export function createAutoFetch({
     }
     if (enabled) log?.('debug', message)
   }
+  // The route callback is deliberately isolated: a logging hook must never be
+  // able to turn a working request into a failed one.
+  const reportRoute = (engine, reason = '') => {
+    try {
+      onRoute?.(engine, reason)
+    } catch {}
+  }
   return async function autoFetch(input, init = {}) {
     const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
     const url = request ? request.url : String(input)
@@ -245,9 +253,17 @@ export function createAutoFetch({
     const activeSignal = init.signal ?? request?.signal
     // `reason` is only ever a log string: the request always leaves with the
     // buffered `sendInit`, never with the reason itself.
-    const tagDirect = (reason) => {
+    const tagDirect = async (reason, code = reason) => {
       if (reason) log?.('debug', `engine auto: ${reason}; using Platform API credits`)
-      return Promise.resolve(directFetch(url, sendInit)).then((response) => tagEngine(response, 'direct'))
+      const response = await directFetch(url, sendInit)
+      const status = Number(response?.status)
+      if (response && status >= 200 && status < 400) {
+        reportRoute('direct', code || 'direct')
+      } else {
+        // A 4xx/5xx is not "serving": keep the last successful route intact.
+        logDebug(`engine auto: direct failed (${Number.isFinite(status) ? status : 'no response'})`)
+      }
+      return tagEngine(response, 'direct')
     }
     // A caller that switched the fallback off never lets a chat request reach
     // the Platform API, not even for a body too large to buffer or a 402.
@@ -317,16 +333,16 @@ export function createAutoFetch({
       // Too big to buffer: only the direct engine can stream it through, and it
       // must not be re-sent anywhere else afterwards. With the fallback switched
       // off the stream still belongs to ACP, which reads it once itself.
-      if (!fallbackBlocked()) return tagDirect('request body above the buffering limit')
+      if (!fallbackBlocked()) return tagDirect('request body above the buffering limit', 'too-large')
     }
 
     const model = modelFromBody(body)
     const directReason = shouldUseDirect?.({ model }) || ''
-    if (directReason) return tagDirect(directReason)
+    if (directReason) return tagDirect(directReason, directReason)
 
     const directAfterAcp = (detail) => {
       log?.('warn', `engine auto: vibe-acp cannot serve this request (${detail}); using Platform API credits`)
-      return tagDirect()
+      return tagDirect(undefined, 'acp-fallback')
     }
     // Fallback switched off: hand the typed ACP error back instead of spending
     // the other pool.
@@ -375,6 +391,7 @@ export function createAutoFetch({
       // Settles the "which pool paid?" question without digging into billing:
       // the absence of the warn line above plus this line both point at ACP.
       logDebug('engine auto: served by vibe-acp')
+      reportRoute('acp')
     }
     return tagEngine(response, 'acp')
   }

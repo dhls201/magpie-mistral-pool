@@ -877,6 +877,18 @@ test('engine auto treats a missing CLI as "use the API pool" and stops retrying'
     body: autoBody('again'),
   })
   assert.equal(second.headers.get('x-magpie-engine'), 'direct')
+  assert.ok(logs.includes('info: engine auto: serving via direct (Platform API credits; reason=acp-fallback)'))
+  assert.ok(logs.includes('info: engine auto: serving via direct (Platform API credits; reason=acp-unavailable)'))
+  const unavailableWarnings = () => logs.filter((line) => line.includes('vibe-acp is unavailable')).length
+  assert.equal(unavailableWarnings(), 1)
+
+  const third = await loader.fetch(CHAT_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-session-id': 'auto-cli' },
+    body: autoBody('once more'),
+  })
+  assert.equal(third.headers.get('x-magpie-engine'), 'direct')
+  assert.equal(unavailableWarnings(), 1)
 })
 
 test('engine auto sends an API key straight to the Platform API', async () => {
@@ -1010,6 +1022,66 @@ test('createAutoFetch says when ACP served the request, and only under ACP debug
   // The header alone cannot be trusted through the Magpie gateway, so the
   // quiet path stays quiet until the user asks for ACP debug.
   assert.deepEqual(await run(() => false), [])
+})
+
+test('createAutoFetch reports the route that served a chat', async () => {
+  const routes = []
+  const fetchAuto = autoFetchFor({
+    onRoute: (engine, reason) => routes.push([engine, reason]),
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(response.status, 200)
+  assert.deepEqual(routes, [['acp', '']])
+})
+
+test('createAutoFetch reports a direct route and its reason', async () => {
+  const routes = []
+  const fetchAuto = autoFetchFor({
+    shouldUseDirect: () => 'api-surface-model',
+    onRoute: (engine, reason) => routes.push([engine, reason]),
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(response.status, 200)
+  assert.deepEqual(routes, [['direct', 'api-surface-model']])
+})
+
+test('createAutoFetch does not report a model list as a chat route', async () => {
+  const routes = []
+  const fetchAuto = autoFetchFor({
+    onRoute: (engine, reason) => routes.push([engine, reason]),
+  })
+  const response = await fetchAuto('https://api.mistral.ai/v1/models', { method: 'GET' })
+  assert.equal(response.status, 200)
+  assert.deepEqual(routes, [])
+})
+
+test('createAutoFetch never reports a direct 4xx/5xx as serving', async () => {
+  for (const status of [402, 500]) {
+    const routes = []
+    const logs = []
+    const fetchAuto = autoFetchFor({
+      shouldUseDirect: () => 'api-surface-model',
+      directFetch: async () => new Response('failed', { status }),
+      onRoute: (engine, reason) => routes.push([engine, reason]),
+      isDebug: () => true,
+      log: (level, message) => logs.push(`${level}: ${message}`),
+    })
+    const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+    assert.equal(response.status, status)
+    assert.deepEqual(routes, [])
+    assert.ok(logs.some((line) => line.includes(`engine auto: direct failed (${status})`)))
+  }
+})
+
+test('createAutoFetch swallows a throwing onRoute callback', async () => {
+  const fetchAuto = autoFetchFor({
+    onRoute: () => {
+      throw new Error('route hook failed')
+    },
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(response.status, 200)
+  assert.equal(await response.text(), 'acp')
 })
 
 const runAutoQuiet = async (overrides) => {

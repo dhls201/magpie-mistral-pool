@@ -244,6 +244,31 @@ export async function server(input = {}, options = {}) {
   const quotaProbes = new Map()
   let acpUnavailableUntil = 0
   let acpBinaryProbe = null
+  // engine auto: report the route decision at the call site instead of
+  // sniffing the response header. The header is still set for direct callers,
+  // but the gateway rebuilds it, so it cannot be the source of truth here.
+  let lastRoutedRoute = ''
+  let acpUnavailableWarned = false
+  const noteRoute = (engine, reason = '') => {
+    if (engine !== 'acp' && engine !== 'direct') return
+    const route = `${engine}:${reason}`
+    if (route === lastRoutedRoute) return
+    lastRoutedRoute = route
+    if (engine === 'acp') {
+      acpUnavailableWarned = false
+      log?.('info', 'engine auto: serving via acp (Monthly Vibe)')
+      return
+    }
+    const suffix = reason ? `; reason=${reason}` : ''
+    log?.('info', `engine auto: serving via direct (Platform API credits${suffix})`)
+    if (reason === 'acp-unavailable' && !acpUnavailableWarned) {
+      acpUnavailableWarned = true
+      log?.(
+        'warn',
+        'engine auto: vibe-acp is unavailable; using Platform API credits. Set options.vibeAcpPath if the binary is not on the host PATH.',
+      )
+    }
+  }
   const setBounded = (map, mapKey, mapValue) => {
     if (map.has(mapKey)) map.delete(mapKey)
     map.set(mapKey, mapValue)
@@ -559,6 +584,7 @@ export async function server(input = {}, options = {}) {
                 evictBridge(key)
               },
               onSuccess: () => acpQuotaBlockedUntil.delete(key),
+              onRoute: noteRoute,
               isDebug: () => readBoolOption('acp_debug', options.debug),
               log,
             }),
