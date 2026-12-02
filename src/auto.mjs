@@ -97,6 +97,44 @@ export function tagEngine(response, engine) {
   }
 }
 
+// A streaming ACP turn keeps flowing after the headers go out, so its success
+// must be reported once the stream closes cleanly, not at header time — a
+// mid-stream disconnect must never read as "served". Non-SSE bodies are already
+// complete when handed back, so they keep the eager path.
+function instrumentAcpStreaming(response, { onServed, onStreamError }) {
+  const body = response?.body
+  const contentType = response?.headers?.get?.('content-type') || ''
+  if (!body || !/text\/event-stream/i.test(contentType)) {
+    onServed()
+    return response
+  }
+  const reader = body.getReader()
+  const stream = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { value, done } = await reader.read()
+        if (done) {
+          controller.close()
+          onServed()
+          return
+        }
+        controller.enqueue(value)
+      } catch (error) {
+        onStreamError?.(error)
+        controller.error(error)
+      }
+    },
+    cancel(reason) {
+      Promise.resolve(reader.cancel(reason)).catch(() => {})
+    },
+  })
+  return new Response(stream, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  })
+}
+
 export const ACP_UNAVAILABLE_CODES = new Set(['ACP_UNAVAILABLE', 'CLI_NOT_FOUND', 'ENOENT', 'EACCES'])
 // Codes whose HTTP status already says what happened. Guessing from their text
 // would silence an honest 400/413/429 into a quota answer: a "replay budget"
@@ -195,6 +233,34 @@ export function createAcpFetch({ bridge, getBridge, fallback }) {
     } catch (error) {
       if (activeSignal?.aborted) throw error
       return jsonErrorResponse(error)
+    }
+  }
+}
+
+/**
+ * Route-conclusion logger for `auto`. Deduped per API key, so alternating
+ * requests across several provisioned keys do not flap the "serving via …"
+ * line on every call; a single key that keeps re-routing still logs each change.
+ */
+export function createRouteNotifier(log) {
+  const lastByKey = new Map()
+  let acpUnavailableWarned = false
+  return function noteRoute(key, engine, reason = '') {
+    if (engine !== 'acp' && engine !== 'direct') return
+    const id = String(key ?? '')
+    const route = `${engine}:${reason}`
+    if (lastByKey.get(id) === route) return
+    lastByKey.set(id, route)
+    if (engine === 'acp') {
+      acpUnavailableWarned = false
+      log?.('info', 'engine auto: serving via acp (Monthly Vibe)')
+      return
+    }
+    const suffix = reason ? `; reason=${reason}` : ''
+    log?.('info', `engine auto: serving via direct (Platform API credits${suffix})`)
+    if (reason === 'acp-unavailable' && !acpUnavailableWarned) {
+      acpUnavailableWarned = true
+      log?.('warn', 'engine auto: vibe-acp is unavailable; using Platform API credits. Set options.vibeAcpPath if the binary is not on the host PATH.')
     }
   }
 }
@@ -387,11 +453,19 @@ export function createAutoFetch({
     // "served by vibe-acp" line; a 4xx/5xx Response must not be reported as a win.
     const status = Number(response?.status)
     if (response && status >= 200 && status < 400) {
-      onSuccess?.()
-      // Settles the "which pool paid?" question without digging into billing:
-      // the absence of the warn line above plus this line both point at ACP.
-      logDebug('engine auto: served by vibe-acp')
-      reportRoute('acp')
+      // Report success only once the stream closes cleanly (non-SSE bodies are
+      // complete already). A mid-stream disconnect is logged by the ACP layer
+      // and must not be recorded here as "served".
+      response = instrumentAcpStreaming(response, {
+        onServed: () => {
+          onSuccess?.()
+          // Settles the "which pool paid?" question without digging into
+          // billing: no fallback warn plus this line both point at ACP.
+          logDebug('engine auto: served by vibe-acp')
+          reportRoute('acp')
+        },
+        onStreamError: () => {},
+      })
     }
     return tagEngine(response, 'acp')
   }

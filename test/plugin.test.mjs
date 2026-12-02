@@ -1502,3 +1502,74 @@ test('classifyAcpError tells a dead key from a spent pool and a missing CLI', ()
   // Anything else stays an error for the caller instead of being retried.
   assert.equal(classifyAcpError(withCode('BAD_REQUEST', 400, 'nope')), 'other')
 })
+
+const sseResponse = (body) => new Response(body, {
+  status: 200,
+  headers: { 'content-type': 'text/event-stream' },
+})
+
+test('createAutoFetch reports ACP as served only after the SSE stream closes', async () => {
+  const routes = []
+  const logs = []
+  const encoder = new TextEncoder()
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('data: a\n\n'))
+      controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+      controller.close()
+    },
+  })
+  const fetchAuto = autoFetchFor({
+    getBridge: () => ({ fetch: async () => sseResponse(body) }),
+    isDebug: () => true,
+    onRoute: (engine, reason) => routes.push([engine, reason]),
+    log: (level, message) => logs.push(`${level}: ${message}`),
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(response.status, 200)
+  assert.deepEqual(routes, [], 'a stream is not "served" until it closes cleanly')
+  assert.ok(!logs.includes('debug: engine auto: served by vibe-acp'))
+  await response.text()
+  assert.deepEqual(routes, [['acp', '']])
+  assert.ok(logs.includes('debug: engine auto: served by vibe-acp'))
+})
+
+test('createAutoFetch never reports a mid-stream ACP failure as served', async () => {
+  const routes = []
+  const logs = []
+  const encoder = new TextEncoder()
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('data: a\n\n'))
+      controller.error(new Error('connection lost'))
+    },
+  })
+  const fetchAuto = autoFetchFor({
+    getBridge: () => ({ fetch: async () => sseResponse(body) }),
+    isDebug: () => true,
+    onRoute: (engine, reason) => routes.push([engine, reason]),
+    log: (level, message) => logs.push(`${level}: ${message}`),
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(response.status, 200)
+  await assert.rejects(() => response.text())
+  assert.deepEqual(routes, [])
+  assert.ok(!logs.some((line) => line.includes('served by vibe-acp')))
+})
+
+test('createRouteNotifier dedupes the route log per key, not globally', () => {
+  const logs = []
+  const noteRoute = _internal.createRouteNotifier((level, message) => logs.push(`${level}: ${message}`))
+  noteRoute('key-a', 'acp')
+  noteRoute('key-a', 'acp') // same key, same route: deduped
+  noteRoute('key-b', 'acp') // different key still logs
+  noteRoute('key-a', 'direct', 'acp-fallback') // key-a route change logs
+  noteRoute('key-a', 'direct', 'acp-fallback') // deduped
+  noteRoute('key-b', 'direct', 'acp-fallback') // key-b route change logs
+  assert.deepEqual(logs, [
+    'info: engine auto: serving via acp (Monthly Vibe)',
+    'info: engine auto: serving via acp (Monthly Vibe)',
+    'info: engine auto: serving via direct (Platform API credits; reason=acp-fallback)',
+    'info: engine auto: serving via direct (Platform API credits; reason=acp-fallback)',
+  ])
+})
