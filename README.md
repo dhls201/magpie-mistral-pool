@@ -119,14 +119,14 @@ vibe-acp --version
 | `firstOutputMs` | 720000 | 首字节预算 |
 | `idleMs` | 300000 | 流式 chunk 之间的空闲预算 |
 | `includeApiSurface` | `false` | 是否放出 `codestral` / `ministral` / `pixtral`；也可在 Magpie 面板的 `Show API-surface models` 开关实时切换 |
-| `contextShaping` | `true` | `auto` / `acp` 向宿主公布 Vibe 压缩阈值减 16K 后的窗口；`direct` 始终用原始窗口，设 `false` 可整体回退 |
+| `contextShaping` | `true` | `auto` / `acp` 向宿主公布 Vibe 压缩阈值减 16K（小窗口按 10% 封顶）后的窗口；`direct` 始终用原始窗口，设 `false` 可整体回退 |
 
 等待工具结果的计时从工具调用交给客户端时开始，独立于 `sessionTtlMs`。
 优先淘汰空闲会话；没有空闲会话时，才回收超过宽限期的工具会话。
 工具可能运行超过 5 分钟时，可调大 `parkedEvictAfterMs`；超过 30 分钟时，也需调大 `parkedTtlMs`。
 晚到的工具结果会随历史重放到新子进程，无法保留原子进程的温热状态。
 
-`auto` / `acp` 报给宿主的上下文窗口是 `min(max_context_length, round(0.9 × max)) - 16384`：1M 模型显示约 927K，262K 模型显示约 220K。这样宿主会先于 Vibe 自己压缩，避免历史在子进程里静默丢失；`engine: "direct"` 仍报原始窗口。显示值变小是预期行为，不是 bug；遇到客户端异常可用 `contextShaping: false` 回退。
+`auto` / `acp` 报给宿主的上下文窗口是 `min(max_context_length, round(0.9 × max)) - min(16384, round(0.1 × max))`：1M 模型显示约 927K，262K 模型显示约 220K，16K 的小模型约 13K（固定减 16K 会把小窗口压成 1）。上游 `/v1/models` 的别名（如 `mistral-large-4`）按规范 id 的窗口计算。这样宿主会先于 Vibe 自己压缩，避免历史在子进程里静默丢失；`engine: "direct"` 仍报原始窗口。显示值变小是预期行为，不是 bug；遇到客户端异常可用 `contextShaping: false` 回退。
 
 环境变量：`VIBE_ACP_CMD` 覆盖 `vibe-acp` 命令；`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` 参与下面的代理自动探测。
 

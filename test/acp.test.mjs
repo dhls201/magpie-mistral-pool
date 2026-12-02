@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { AcpBridge } from '../src/acp/runtime.mjs'
-import { buildChildEnv, cmdShimArgv, prepareVibeHome, pruneSessionsDir, resolveVibeAcp, stableSessionsDir } from '../src/acp/config.mjs'
+import { buildChildEnv, cmdShimArgv, prepareVibeHome, pruneSessionsDir, resolveModelSpec, resolveVibeAcp, stableSessionsDir } from '../src/acp/config.mjs'
 import { findExecutableInPath, isVibeAcpAvailable } from '../src/acp/config.mjs'
 import { JsonRpcPeer } from '../src/acp/jsonrpc.mjs'
 import { DEFAULT_MAX_REPLAY_BYTES, buildReplayText, positiveBudget, toPromptBlocks } from '../src/acp/openai.mjs'
@@ -730,6 +730,15 @@ test('prepareVibeHome pins the session storage root for prefix-cache hits', () =
     readFileSync(join(first, 'prompts', 'magpie_bridge.md'), 'utf8'),
     readFileSync(join(second, 'prompts', 'magpie_bridge.md'), 'utf8'),
   )
+})
+
+test('an alias model id configures the child with the canonical window', () => {
+  const large = resolveModelSpec('mistral-large-4')
+  assert.equal(large.id, 'mistral-large-4')
+  assert.equal(large.maxContextLength, 1_048_576)
+  assert.equal(large.name, 'Mistral Large 4')
+  assert.equal(resolveModelSpec('glm-5-latest').maxContextLength, 1_048_576)
+  assert.equal(resolveModelSpec('mistral-medium-3.5').maxContextLength, 262_144)
 })
 
 test('bridges reuse a deterministic server name and storage root per key', () => {

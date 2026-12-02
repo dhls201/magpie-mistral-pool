@@ -8,7 +8,9 @@ import {
   isStreamBody,
   loadModels,
   markFallback,
+  modelsFromList,
   originOf,
+  resolveStaticModel,
   sanitizeHeaders,
   shapeModels,
   toOpenCodeModel,
@@ -143,6 +145,60 @@ test('vibeWindowOf leaves room for the host to compact before Vibe', () => {
     autoCompactThreshold: 235_930,
     advertisedContext: 219_546,
   })
+  // A fixed 16K headroom would leave these tiny windows at 1 token.
+  assert.equal(vibeWindowOf(16_384).advertisedContext, 13_108)
+  assert.equal(vibeWindowOf(8_192).advertisedContext, 6_554)
+  assert.equal(
+    toOpenCodeModel('mistral-ocr-2512', { max_context_length: 16_384 }, undefined, {
+      advertiseContext: true,
+    }).limit.context,
+    13_108,
+  )
+})
+
+test('an upstream model alias resolves to the canonical context', () => {
+  assert.equal(resolveStaticModel('mistral-large-4'), STATIC_VIBE_MODELS['mistral-large-4-0'])
+  assert.equal(resolveStaticModel('glm-5-latest'), STATIC_VIBE_MODELS['zai-glm-5-3'])
+
+  const listed = modelsFromList([{
+    id: 'mistral-large-4',
+    billing_model_name: 'mistral-large-4-0-a',
+    aliases: ['mistral-large-4-0', 'mistral-large-latest'],
+    max_context_length: 1_048_576,
+  }])
+  assert.equal(listed['mistral-large-4'].limit.context, 927_334)
+
+  const shaped = shapeModels({
+    'mistral-large-4': structuredClone(STATIC_VIBE_MODELS['mistral-large-4-0']),
+    'glm-5-latest': structuredClone(STATIC_VIBE_MODELS['zai-glm-5-3']),
+  })
+  assert.equal(shaped['mistral-large-4'].limit.context, 927_334)
+  assert.equal(shaped['glm-5-latest'].limit.context, 927_334)
+})
+
+test('a /models fallback keeps the canonical window for aliased ids', async () => {
+  const fetchImpl = async (url) => {
+    if (String(url).includes('/model-catalog')) return json({ error: 'nope' }, 404)
+    return json({
+      data: [
+        {
+          id: 'mistral-large-4',
+          billing_model_name: 'mistral-large-4-0-a',
+          aliases: ['mistral-large-4-0', 'mistral-large-latest'],
+          max_context_length: 1_048_576,
+        },
+        {
+          id: 'glm-5-latest',
+          billing_model_name: 'zai-glm-5-3',
+          aliases: ['zai-glm-5-3', 'zai-glm-5'],
+          max_context_length: 1_048_576,
+        },
+      ],
+    })
+  }
+  const models = await loadModels({ key: 'k', keyType: 'vibe', options: { fetch: fetchImpl } })
+  assert.equal(models['mistral-large-4'].limit.context, 927_334)
+  assert.equal(models['glm-5-latest'].limit.context, 927_334)
 })
 
 test('cloneStaticModels shapes known models while STATIC_VIBE_MODELS stays raw', () => {

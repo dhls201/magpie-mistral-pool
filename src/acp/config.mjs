@@ -17,7 +17,7 @@ import {
 import { lstat, readdir, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
-import { STATIC_VIBE_MODELS, vibeWindowOf } from '../core.mjs'
+import { resolveStaticModel, vibeWindowOf } from '../core.mjs'
 import { LOOPBACK_NO_PROXY, PROXY_VARS, parseNoProxy, resolveProxy } from '../proxy.mjs'
 
 const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
@@ -38,7 +38,9 @@ const DEFAULT_THINKING = ['low', 'medium', 'high']
 
 export function resolveModelSpec(id) {
   const raw = String(id || 'mistral-medium-latest').trim()
-  const known = STATIC_VIBE_MODELS[raw]
+  // An alias id from /v1/models still gets the canonical window, so the child
+  // compacts where the host was told it would.
+  const known = resolveStaticModel(raw)
   const context = Number(known?.limit?.context) > 0 ? Number(known.limit.context) : 262_144
   const window = vibeWindowOf(context)
   return {

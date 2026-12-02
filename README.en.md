@@ -121,14 +121,14 @@ How the bridge works:
 | `firstOutputMs` | 720000 | first-byte budget |
 | `idleMs` | 300000 | idle budget between stream chunks |
 | `includeApiSurface` | `false` | also expose `codestral` / `ministral` / `pixtral`; also togglable live via the Magpie panel's `Show API-surface models` option |
-| `contextShaping` | `true` | advertise the window Vibe actually compacts at (threshold minus 16K) for `auto`/`acp`; `direct` always keeps the raw window, and `false` reverts every engine |
+| `contextShaping` | `true` | advertise the window Vibe actually compacts at (threshold minus 16K, capped at 10% for small windows) for `auto`/`acp`; `direct` always keeps the raw window, and `false` reverts every engine |
 
 The parked timer starts when tool calls are handed to the client, independently of `sessionTtlMs`.
 Idle sessions are evicted first; only when none is available can a parked session past its grace period be recycled.
 Raise `parkedEvictAfterMs` for tools that may run longer than five minutes, and `parkedTtlMs` for tools exceeding thirty minutes.
 Late tool results are replayed with the conversation history into a new child, losing the original child's warm state.
 
-For `auto` / `acp`, the context advertised to the host is `min(max_context_length, round(0.9 × max)) - 16384`: a 1M model shows about 927K, a 262K model about 220K. That makes the host compact before Vibe itself does, instead of letting history silently disappear inside the child. `engine: "direct"` still reports the raw window. A smaller displayed window is expected, not a bug; set `contextShaping: false` to revert.
+For `auto` / `acp`, the context advertised to the host is `min(max_context_length, round(0.9 × max)) - min(16384, round(0.1 × max))`: a 1M model shows about 927K, a 262K model about 220K, and a 16K model about 13K (a fixed 16K headroom would leave it at 1 token). `/v1/models` aliases such as `mistral-large-4` use the canonical model's window. That makes the host compact before Vibe itself does, instead of letting history silently disappear inside the child. `engine: "direct"` still reports the raw window. A smaller displayed window is expected, not a bug; set `contextShaping: false` to revert.
 
 Environment: `VIBE_ACP_CMD` overrides the `vibe-acp` command; `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` take part in the proxy lookup described under *Proxy*.
 

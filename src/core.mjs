@@ -14,12 +14,16 @@ export const COMPACTION_HEADROOM_TOKENS = 16_384
 export function vibeWindowOf(context) {
   const maxContextLength = Number(context) > 0 ? Number(context) : DEFAULT_LIMIT.context
   const autoCompactThreshold = Math.max(4_000, Math.round(maxContextLength * 0.9))
+  // A fixed 16K headroom would swallow a small window entirely (16K -> 1 token).
+  // Keep the full 16K only where the context can afford it; small models give
+  // up at most a tenth of their window instead.
+  const headroom = Math.min(COMPACTION_HEADROOM_TOKENS, Math.round(maxContextLength * 0.1))
   return {
     maxContextLength,
     autoCompactThreshold,
     advertisedContext: Math.max(
       1,
-      Math.min(maxContextLength, autoCompactThreshold) - COMPACTION_HEADROOM_TOKENS,
+      Math.min(maxContextLength, autoCompactThreshold) - headroom,
     ),
   }
 }
@@ -286,6 +290,35 @@ export const STATIC_VIBE_MODELS = Object.freeze(
   Object.fromEntries(MODEL_SPECS.map((spec) => [spec.id, staticModelOf(spec)])),
 )
 
+// Upstream /v1/models exposes several aliases per model. The Vibe catalog uses
+// canonical ids, but a /models fallback (or a client configured earlier) can
+// still ask for an alias. Resolve those to the same static record so the
+// advertised window, the reshaped persisted list and the child's
+// max_context_length all agree instead of falling back to 262K.
+const MODEL_ALIASES = Object.freeze({
+  'mistral-large-4': 'mistral-large-4-0',
+  'mistral-large-latest': 'mistral-large-4-0',
+  'zai-glm-5': 'zai-glm-5-3',
+  'zai-glm-latest': 'zai-glm-5-3',
+  'glm-5-latest': 'zai-glm-5-3',
+  'glm-5-latest-short': 'zai-glm-5-3',
+  'mistral-medium': 'mistral-medium-latest',
+  'mistral-medium-3-5': 'mistral-medium-latest',
+  'mistral-medium-3.5': 'mistral-medium-latest',
+  'mistral-medium-3': 'mistral-medium-latest',
+  'mistral-medium-2604': 'mistral-medium-latest',
+  'magistral-medium-latest': 'mistral-medium-latest',
+  'mistral-small-2603': 'mistral-vibe-cli-fast',
+  'mistral-small-latest': 'mistral-vibe-cli-fast',
+  'magistral-small-latest': 'mistral-vibe-cli-fast',
+})
+
+/** The curated static record for an id or one of its upstream aliases. */
+export function resolveStaticModel(id) {
+  if (typeof id !== 'string') return undefined
+  return STATIC_VIBE_MODELS[id] ?? STATIC_VIBE_MODELS[MODEL_ALIASES[id]]
+}
+
 export function cloneStaticModels({ advertiseContext = true } = {}) {
   return shapeModels(STATIC_VIBE_MODELS, { advertiseContext })
 }
@@ -341,7 +374,7 @@ export function shapeModels(models, { advertiseContext = true } = {}) {
   for (const [id, model] of Object.entries(models)) {
     const copy = structuredClone(model)
     if (copy?.limit && !isApiSurfaceModel(id)) {
-      const raw = Number(STATIC_VIBE_MODELS[id]?.limit?.context)
+      const raw = Number(resolveStaticModel(id)?.limit?.context)
       const current = Number(copy.limit.context)
       if (raw > 0 && current === raw) {
         copy.limit.context = vibeWindowOf(raw).advertisedContext
@@ -359,13 +392,15 @@ export function shapeModels(models, { advertiseContext = true } = {}) {
  * Known Vibe models keep their curated limits and price; unknown entries
  * take what the catalog states and sensible defaults.
  */
-export function toOpenCodeModel(id, entry = {}, known = STATIC_VIBE_MODELS[id], { advertiseContext = true } = {}) {
+export function toOpenCodeModel(id, entry = {}, known = resolveStaticModel(id), { advertiseContext = true } = {}) {
   const base = known ?? {}
   const raw = Number(entry.max_context_length) > 0
     ? Number(entry.max_context_length)
     : base.limit?.context ?? DEFAULT_LIMIT.context
-  const childContext = Number(STATIC_VIBE_MODELS[id]?.limit?.context) > 0
-    ? Number(STATIC_VIBE_MODELS[id].limit.context)
+  // Cap what the live list claims by the curated window of the resolved model,
+  // not by a lookup on the raw id: modelsFromList may have matched an alias.
+  const childContext = Number(base.limit?.context) > 0
+    ? Number(base.limit.context)
     : DEFAULT_LIMIT.context
   const context = advertiseContext && !isApiSurfaceModel(id)
     ? vibeWindowOf(Math.min(raw, childContext)).advertisedContext
@@ -403,7 +438,7 @@ export function modelsFromCatalog(entries, { vibeOnly = true, advertiseContext =
     if (typeof id !== 'string' || !id) continue
     if (vibeOnly && isApiSurfaceModel(id)) continue
     if (vibeOnly && typeof entry.surface === 'string' && !/vibe/i.test(entry.surface)) continue
-    out[id] = toOpenCodeModel(id, entry, STATIC_VIBE_MODELS[id], { advertiseContext })
+    out[id] = toOpenCodeModel(id, entry, resolveStaticModel(id), { advertiseContext })
   }
   return out
 }
@@ -421,7 +456,7 @@ export function modelsFromList(entries, { vibeOnly = true, advertiseContext = tr
     ].filter((name) => typeof name === 'string' && name)
     const knownId = names.find((name) => STATIC_VIBE_MODELS[name])
     if (vibeOnly && !knownId) continue
-    const known = knownId ? STATIC_VIBE_MODELS[knownId] : undefined
+    const known = knownId ? STATIC_VIBE_MODELS[knownId] : resolveStaticModel(id)
     out[id] = toOpenCodeModel(id, { ...entry, label: entry.name ?? known?.name }, known, { advertiseContext })
   }
   return out
