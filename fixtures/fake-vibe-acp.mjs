@@ -133,6 +133,18 @@ async function prompt(rpcId, params) {
     return
   }
 
+  if (text.includes('TRIGGER_MIDFAIL')) {
+    notify('session/update', {
+      sessionId: 'fake-session',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial:' } },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    // Mirrors a real vibe-acp upstream drop surfacing as an internal error on
+    // the in-flight session/prompt, after some output already streamed.
+    send({ id: rpcId, error: { code: -32603, message: 'Server disconnected without sending a response.' } })
+    return
+  }
+
   if (text.includes('TRIGGER_SLOW')) {
     const slowTurn = ++slowSeq
     const ignoreCancel = text.includes('IGNORE_CANCEL')

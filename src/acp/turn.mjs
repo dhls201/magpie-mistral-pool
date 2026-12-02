@@ -142,6 +142,10 @@ export class Turn {
     this.finished = false
     this.settled = false
     this.produced = false
+    // Time of the first real content/thought chunk (not the synthetic role
+    // chunk), so a stream-failure log can report a meaningful first-output
+    // latency. 0 until the agent produces something.
+    this.producedAt = 0
     this.usage = undefined
     this.contextTokens = undefined
     this.steps = undefined
@@ -195,9 +199,11 @@ export class Turn {
     if (!text) return
     if (kind === 'agent_message_chunk') {
       this.produced = true
+      if (!this.producedAt) this.producedAt = Date.now()
       this.events.push({ kind: 'text', text })
     } else if (kind === 'agent_thought_chunk') {
       this.produced = true
+      if (!this.producedAt) this.producedAt = Date.now()
       this.events.push({ kind: 'thought', text })
     }
   }

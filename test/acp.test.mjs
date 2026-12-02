@@ -15,9 +15,10 @@ const here = fileURLToPath(new URL('.', import.meta.url))
 const fake = join(here, '..', 'fixtures', 'fake-vibe-acp.mjs')
 const emptyHome = join(tmpdir(), 'magpie-acp-test-home')
 
-function bridge(options = {}) {
+function bridge(options = {}, log) {
   return new AcpBridge({
     apiKey: 'test-key',
+    log,
     options: {
       vibeAcpPath: process.execPath,
       vibeAcpArgs: [fake],
@@ -1542,4 +1543,57 @@ test('the replay budget defaults to 4 MiB and honours options.maxReplayBytes', (
     () => buildReplayText({ ...base, input: [big], maxBytes: 1024 * 1024 }),
     (error) => error?.code === 'REPLAY_OVERFLOW' && error?.status === 413,
   )
+})
+
+test('a mid-stream ACP failure logs one structured attribution warn', async () => {
+  const logs = []
+  const acp = bridge({}, (level, message) => logs.push(`${level}: ${message}`))
+  try {
+    const res = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'midfail-1',
+      payload: payload({ messages: [{ role: 'user', content: 'TRIGGER_MIDFAIL' }] }),
+    }))
+    assert.equal(res.status, 200)
+    await assert.rejects(() => res.text())
+    const failed = logs.filter((line) => line.includes('acp stream failed'))
+    assert.equal(failed.length, 1, 'exactly one attribution warn per failed stream')
+    const line = failed[0]
+    assert.match(line, /phase=streaming/)
+    assert.match(line, /code=PROVIDER_ERROR/)
+    assert.match(line, /kind=upstream-disconnect/)
+    assert.match(line, /fatal=true/)
+    assert.match(line, /chunks=\d+/)
+    assert.match(line, /bytes=\d+/)
+    assert.match(line, /compactionNearby=false/)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('a caller abort mid-stream never logs a stream-failed warn', async () => {
+  const logs = []
+  const acp = bridge({}, (level, message) => logs.push(`${level}: ${message}`))
+  const controller = new AbortController()
+  try {
+    const res = await acp.fetch('https://api.mistral.ai/v1/chat/completions', {
+      ...request({ session: 'abort-stream-1', payload: payload({ messages: [{ role: 'user', content: 'TRIGGER_STREAM' }] }) }),
+      signal: controller.signal,
+    })
+    assert.equal(res.status, 200)
+    const reader = res.body.getReader()
+    await reader.read()
+    controller.abort()
+    await assert.rejects(async () => {
+      for (;;) {
+        const { done } = await reader.read()
+        if (done) break
+      }
+    })
+    assert.ok(
+      !logs.some((line) => line.includes('acp stream failed')),
+      'abort must not look like an upstream failure',
+    )
+  } finally {
+    await acp.dispose()
+  }
 })

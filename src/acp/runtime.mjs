@@ -452,6 +452,7 @@ export class AcpBridge {
       throw new AcpError('Too many live Vibe ACP sessions; close one before opening another.', 'MAX_SESSIONS', 503)
     }
     conv.opening = true
+    conv.lastCompactionAt = 0
     let binary
     let spawnError = null
     try {
@@ -505,7 +506,11 @@ export class AcpBridge {
       let stderr = ''
       child.stderr?.setEncoding?.('utf8')
       child.stderr?.on('data', (value) => {
-        stderr = (stderr + String(value)).slice(-8_192)
+        const chunk = String(value)
+        stderr = (stderr + chunk).slice(-8_192)
+        // A compaction line is only a diagnostic hint for a nearby disconnect,
+        // never proof of causation, so we just remember when it was seen.
+        if (/compaction/i.test(chunk)) conv.lastCompactionAt = Date.now()
         if (this.#debugEnabled()) {
           this.log?.('debug', `vibe-acp stderr: ${this.#redact(stderr).slice(-400)}`)
         }
@@ -853,6 +858,10 @@ export class AcpBridge {
   #stream(turn, first, { id, model, signal, release, conv, onFinish }) {
     const encoder = new TextEncoder()
     const iterator = this.#chunks(turn, first, { id, model, signal, release, onFinish, conv })
+    // Pass-through counters for the attribution log: never buffer, just tally
+    // what the client already received before the stream broke.
+    let bytesOut = 0
+    let chunks = 0
     return new ReadableStream({
       pull: async (controller) => {
         // A live consumer is the only clock this read loop has. Refresh on
@@ -862,14 +871,20 @@ export class AcpBridge {
         conv.lastUsed = turn.lastProgressAt
         try {
           const { value, done } = await iterator.next()
-          if (done) controller.close()
-          else {
+          if (done) {
+            controller.close()
+          } else {
             turn.lastProgressAt = Date.now()
             conv.lastUsed = turn.lastProgressAt
-            controller.enqueue(encoder.encode(value))
+            const frame = encoder.encode(value)
+            bytesOut += frame.byteLength
+            chunks += 1
+            controller.enqueue(frame)
           }
         } catch (error) {
-          controller.error(mapError(error))
+          const mapped = mapError(error)
+          this.#logStreamFailure(turn, conv, error, { signal, bytesOut, chunks })
+          controller.error(mapped)
         }
       },
       cancel: (reason) => {
@@ -879,6 +894,48 @@ export class AcpBridge {
         onFinish?.()
       },
     })
+  }
+
+  // One structured warn per failed ACP stream so a mid-reply disconnect can be
+  // attributed without guessing from the client's error text. A caller cancel
+  // is not an upstream failure and is skipped; the detail stays diagnostic only
+  // and never changes control flow.
+  #logStreamFailure(turn, conv, error, { signal, bytesOut, chunks }) {
+    if (signal?.aborted) return
+    const mapped = error instanceof AcpError ? error : mapError(error)
+    if (mapped.code === 'ABORTED') return
+    const phase = turn.produced ? 'streaming' : 'before-first-chunk'
+    const elapsedMs = Math.max(0, Date.now() - Number(turn.startedAt || Date.now()))
+    const firstChunkMs = turn.producedAt ? Math.max(0, turn.producedAt - Number(turn.startedAt || turn.producedAt)) : 'none'
+    const fatal = this.#isFatal(error)
+    const compactionNearby = conv.lastCompactionAt
+      ? Date.now() - conv.lastCompactionAt <= 5 * 60 * 1_000
+      : false
+    this.log?.('warn', [
+      'acp stream failed',
+      'route=acp',
+      `phase=${phase}`,
+      `elapsed=${elapsedMs}ms`,
+      `bytes=${bytesOut}`,
+      `chunks=${chunks}`,
+      `firstChunkMs=${firstChunkMs}`,
+      `code=${mapped.code ?? 'PROVIDER_ERROR'}`,
+      `kind=${this.#streamFailureKind(mapped)}`,
+      `fatal=${fatal}`,
+      `compactionNearby=${compactionNearby}`,
+    ].join(' '))
+  }
+
+  #streamFailureKind(mapped) {
+    const code = String(mapped?.code ?? '')
+    if (code === 'TIMEOUT') return 'timeout'
+    if (code === 'CONTEXT_WINDOW') return 'context-window'
+    if (code === 'ACP_CLOSED') return 'child-closed'
+    const message = String(mapped?.message ?? '')
+    if (/disconnect|socket|ECONNRESET|connection (?:was )?(?:closed|lost|reset)|broken pipe|without sending a response/i.test(message)) {
+      return 'upstream-disconnect'
+    }
+    return code ? code.toLowerCase() : 'error'
   }
 
   async *#chunks(turn, first, { id, model, signal, release, onFinish, conv }) {
