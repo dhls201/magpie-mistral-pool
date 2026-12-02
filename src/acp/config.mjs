@@ -17,7 +17,7 @@ import {
 import { lstat, readdir, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
-import { STATIC_VIBE_MODELS } from '../core.mjs'
+import { STATIC_VIBE_MODELS, vibeWindowOf } from '../core.mjs'
 import { LOOPBACK_NO_PROXY, PROXY_VARS, parseNoProxy, resolveProxy } from '../proxy.mjs'
 
 const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
@@ -40,13 +40,14 @@ export function resolveModelSpec(id) {
   const raw = String(id || 'mistral-medium-latest').trim()
   const known = STATIC_VIBE_MODELS[raw]
   const context = Number(known?.limit?.context) > 0 ? Number(known.limit.context) : 262_144
+  const window = vibeWindowOf(context)
   return {
     id: raw,
     name: known?.name || raw,
     thinkingLevels: THINKING[raw] ? [...THINKING[raw]] : [...DEFAULT_THINKING],
     supportsImages: known?.attachment !== false,
-    maxContextLength: context,
-    autoCompactThreshold: Math.max(4_000, Math.round(context * 0.9)),
+    maxContextLength: window.maxContextLength,
+    autoCompactThreshold: window.autoCompactThreshold,
   }
 }
 

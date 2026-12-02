@@ -3,11 +3,16 @@ import assert from 'node:assert/strict'
 
 import {
   STATIC_VIBE_MODELS,
+  cloneStaticModels,
   identifyKey,
   isStreamBody,
   loadModels,
+  markFallback,
   originOf,
   sanitizeHeaders,
+  shapeModels,
+  toOpenCodeModel,
+  vibeWindowOf,
   whoamiUrlOf,
 } from '../src/core.mjs'
 
@@ -127,6 +132,62 @@ test('STATIC_VIBE_MODELS is the Vibe surface only', () => {
   assert.equal(STATIC_VIBE_MODELS['mistral-medium-latest'].cost, undefined)
 })
 
+test('vibeWindowOf leaves room for the host to compact before Vibe', () => {
+  assert.deepEqual(vibeWindowOf(1_048_576), {
+    maxContextLength: 1_048_576,
+    autoCompactThreshold: 943_718,
+    advertisedContext: 927_334,
+  })
+  assert.deepEqual(vibeWindowOf(262_144), {
+    maxContextLength: 262_144,
+    autoCompactThreshold: 235_930,
+    advertisedContext: 219_546,
+  })
+})
+
+test('cloneStaticModels shapes known models while STATIC_VIBE_MODELS stays raw', () => {
+  const models = cloneStaticModels()
+  assert.equal(models['deepseek-v4-1-flash-1017'].limit.context, 927_334)
+  assert.equal(models['mistral-medium-latest'].limit.context, 219_546)
+  assert.equal(STATIC_VIBE_MODELS['deepseek-v4-1-flash-1017'].limit.context, 1_048_576)
+
+  const raw = cloneStaticModels({ advertiseContext: false })
+  assert.equal(raw['deepseek-v4-1-flash-1017'].limit.context, 1_048_576)
+})
+
+test('shapeModels reshapes an old raw list without mutating it', () => {
+  const input = {
+    'deepseek-v4-1-flash-1017': structuredClone(STATIC_VIBE_MODELS['deepseek-v4-1-flash-1017']),
+    'mistral-medium-latest': structuredClone(STATIC_VIBE_MODELS['mistral-medium-latest']),
+  }
+  const shaped = shapeModels(input)
+  assert.notEqual(shaped, input)
+  assert.equal(input['deepseek-v4-1-flash-1017'].limit.context, 1_048_576)
+  assert.equal(shaped['deepseek-v4-1-flash-1017'].limit.context, 927_334)
+  assert.equal(shaped['mistral-medium-latest'].limit.context, 219_546)
+
+  const again = shapeModels(shaped)
+  assert.equal(again['deepseek-v4-1-flash-1017'].limit.context, 927_334)
+  assert.equal(again['mistral-medium-latest'].limit.context, 219_546)
+})
+
+test('shapeModels keeps a non-enumerable magpie.fellBack mark', () => {
+  const input = markFallback({
+    'mistral-medium-latest': structuredClone(STATIC_VIBE_MODELS['mistral-medium-latest']),
+  })
+  for (const shaped of [shapeModels(input), shapeModels(input, { advertiseContext: false })]) {
+    assert.equal(shaped[Symbol.for('magpie.fellBack')], true)
+    assert.equal(Object.getOwnPropertyDescriptor(shaped, Symbol.for('magpie.fellBack')).enumerable, false)
+  }
+})
+
+test('API-surface models keep their raw context', () => {
+  const model = toOpenCodeModel('codestral-latest', { max_context_length: 1_048_576 }, undefined, {
+    advertiseContext: true,
+  })
+  assert.equal(model.limit.context, 1_048_576)
+})
+
 test('loadModels prefers the Vibe catalog and filters API-surface models', async () => {
   const urls = []
   const fetchImpl = async (url) => {
@@ -144,8 +205,16 @@ test('loadModels prefers the Vibe catalog and filters API-surface models', async
   assert.ok(models['mistral-vibe-cli-latest'])
   assert.ok(models['mistral-vibe-cli-with-tools'])
   assert.ok(models['mistral-vibe-cli-fast'])
-  assert.equal(models['deepseek-v4-1-flash-1017'].limit.context, 1_048_576)
+  assert.equal(models['deepseek-v4-1-flash-1017'].limit.context, 927_334)
+  assert.equal(models['mistral-vibe-cli-latest'].limit.context, 219_546)
   assert.match(urls[0], /\/model-catalog\?surface=vibe-code$/)
+
+  const raw = await loadModels({
+    key: 'k',
+    keyType: 'vibe',
+    options: { fetch: fetchImpl, advertiseContext: false },
+  })
+  assert.equal(raw['deepseek-v4-1-flash-1017'].limit.context, 1_048_576)
 })
 
 test('loadModels falls back to /models and keeps only Vibe ids', async () => {

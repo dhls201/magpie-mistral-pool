@@ -693,6 +693,19 @@ test('the static model fallback carries a non-enumerable magpie.fellBack mark', 
   assert.ok(Object.keys(models).length > 0)
 })
 
+test('provider.models keeps the fallback mark while reshaping a cached list', async () => {
+  const hooks = await server({}, { engine: 'auto' })
+  const cached = {
+    'deepseek-v4-1-flash-1017': structuredClone(_internal.STATIC_VIBE_MODELS['deepseek-v4-1-flash-1017']),
+  }
+  Object.defineProperty(cached, Symbol.for('magpie.fellBack'), { value: true, enumerable: false })
+  const models = await hooks.provider.models({ models: cached }, {})
+  assert.equal(models['deepseek-v4-1-flash-1017'].limit.context, 927_334)
+  assert.equal(models[Symbol.for('magpie.fellBack')], true)
+  assert.equal(Object.getOwnPropertyDescriptor(models, Symbol.for('magpie.fellBack')).enumerable, false)
+  assert.equal(cached['deepseek-v4-1-flash-1017'].limit.context, 1_048_576)
+})
+
 test('a third direct entry derives its name from the provider id', async () => {
   const hooks = await server({}, { engine: 'direct', providerId: 'mistral-vibe-lab' })
   const cfg = { provider: {} }
@@ -771,6 +784,23 @@ test('engine auto names itself and keeps the Vibe model surface', async () => {
   const keys = hooks.auth.options.map((option) => option.key)
   assert.ok(keys.includes('acp_debug'))
   assert.ok(keys.includes('disable_acp_fallback'))
+})
+
+test('config reshapes a persisted raw model list without mutating it', async () => {
+  const hooks = await server({}, { engine: 'auto', providerId: 'mistral-vibe' })
+  const raw = {
+    'deepseek-v4-1-flash-1017': structuredClone(_internal.STATIC_VIBE_MODELS['deepseek-v4-1-flash-1017']),
+  }
+  assert.equal(raw['deepseek-v4-1-flash-1017'].limit.context, 1_048_576)
+  const cfg = { provider: { 'mistral-vibe': { models: raw } } }
+  await hooks.config(cfg)
+  assert.equal(cfg.provider['mistral-vibe'].models['deepseek-v4-1-flash-1017'].limit.context, 927_334)
+  assert.equal(raw['deepseek-v4-1-flash-1017'].limit.context, 1_048_576)
+
+  const direct = await server({}, { engine: 'direct', providerId: 'mistral-vibe' })
+  const directCfg = { provider: { 'mistral-vibe': { models: raw } } }
+  await direct.config(directCfg)
+  assert.equal(directCfg.provider['mistral-vibe'].models['deepseek-v4-1-flash-1017'].limit.context, 1_048_576)
 })
 
 test('engine auto serves a chat from vibe-acp and marks the response', async () => {

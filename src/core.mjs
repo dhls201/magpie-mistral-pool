@@ -9,6 +9,20 @@ export const PROVIDER = 'mistral-vibe'
 export const DEFAULT_BASE = 'https://api.mistral.ai/v1'
 export const DEFAULT_CONSOLE_BASE = 'https://console.mistral.ai'
 export const DEFAULT_LIMIT = { context: 262_144, output: 32_768 }
+export const COMPACTION_HEADROOM_TOKENS = 16_384
+
+export function vibeWindowOf(context) {
+  const maxContextLength = Number(context) > 0 ? Number(context) : DEFAULT_LIMIT.context
+  const autoCompactThreshold = Math.max(4_000, Math.round(maxContextLength * 0.9))
+  return {
+    maxContextLength,
+    autoCompactThreshold,
+    advertisedContext: Math.max(
+      1,
+      Math.min(maxContextLength, autoCompactThreshold) - COMPACTION_HEADROOM_TOKENS,
+    ),
+  }
+}
 
 const FALLBACK = Symbol.for('magpie.fellBack')
 
@@ -272,8 +286,8 @@ export const STATIC_VIBE_MODELS = Object.freeze(
   Object.fromEntries(MODEL_SPECS.map((spec) => [spec.id, staticModelOf(spec)])),
 )
 
-export function cloneStaticModels() {
-  return structuredClone(STATIC_VIBE_MODELS)
+export function cloneStaticModels({ advertiseContext = true } = {}) {
+  return shapeModels(STATIC_VIBE_MODELS, { advertiseContext })
 }
 
 // The CLI's own wire names. The Vibe catalog lists the models but not these
@@ -285,10 +299,16 @@ const VIBE_CLI_ALIASES = [
   'mistral-vibe-cli-fast',
 ]
 
-function withCliAliases(models, vibeOnly) {
+function withCliAliases(models, vibeOnly, { advertiseContext = true } = {}) {
   if (!vibeOnly) return models
   for (const id of VIBE_CLI_ALIASES) {
-    if (!models[id] && STATIC_VIBE_MODELS[id]) models[id] = structuredClone(STATIC_VIBE_MODELS[id])
+    if (!models[id] && STATIC_VIBE_MODELS[id]) {
+      const model = structuredClone(STATIC_VIBE_MODELS[id])
+      if (advertiseContext && !isApiSurfaceModel(id)) {
+        model.limit.context = vibeWindowOf(model.limit.context).advertisedContext
+      }
+      models[id] = model
+    }
   }
   return models
 }
@@ -302,15 +322,54 @@ export function isApiSurfaceModel(id) {
 }
 
 /**
+ * Reshape a persisted model map without touching the caller's object. A known
+ * model is shaped only when its context still equals the static raw baseline;
+ * an already advertised value is left alone, so repeated config() calls and a
+ * 0.2.3 -> 0.2.4 upgrade are both idempotent.
+ */
+function inheritSymbols(from, to) {
+  for (const symbol of Object.getOwnPropertySymbols(from)) {
+    Object.defineProperty(to, symbol, Object.getOwnPropertyDescriptor(from, symbol))
+  }
+  return to
+}
+
+export function shapeModels(models, { advertiseContext = true } = {}) {
+  if (!models || typeof models !== 'object') return models
+  if (!advertiseContext) return inheritSymbols(models, structuredClone(models))
+  const out = {}
+  for (const [id, model] of Object.entries(models)) {
+    const copy = structuredClone(model)
+    if (copy?.limit && !isApiSurfaceModel(id)) {
+      const raw = Number(STATIC_VIBE_MODELS[id]?.limit?.context)
+      const current = Number(copy.limit.context)
+      if (raw > 0 && current === raw) {
+        copy.limit.context = vibeWindowOf(raw).advertisedContext
+      }
+    }
+    out[id] = copy
+  }
+  // structuredClone drops symbol keys; the host's non-enumerable fallback mark
+  // must survive a shape so the UI still says the list is cached/static.
+  return inheritSymbols(models, out)
+}
+
+/**
  * A catalog or /models entry as the OpenCode 1.x model shape Magpie reads.
  * Known Vibe models keep their curated limits and price; unknown entries
  * take what the catalog states and sensible defaults.
  */
-export function toOpenCodeModel(id, entry = {}, known = STATIC_VIBE_MODELS[id]) {
+export function toOpenCodeModel(id, entry = {}, known = STATIC_VIBE_MODELS[id], { advertiseContext = true } = {}) {
   const base = known ?? {}
-  const context = Number(entry.max_context_length) > 0
+  const raw = Number(entry.max_context_length) > 0
     ? Number(entry.max_context_length)
     : base.limit?.context ?? DEFAULT_LIMIT.context
+  const childContext = Number(STATIC_VIBE_MODELS[id]?.limit?.context) > 0
+    ? Number(STATIC_VIBE_MODELS[id].limit.context)
+    : DEFAULT_LIMIT.context
+  const context = advertiseContext && !isApiSurfaceModel(id)
+    ? vibeWindowOf(Math.min(raw, childContext)).advertisedContext
+    : raw
   const output = Number(entry.max_output_length) > 0
     ? Number(entry.max_output_length)
     : base.limit?.output ?? DEFAULT_LIMIT.output
@@ -337,20 +396,20 @@ export function toOpenCodeModel(id, entry = {}, known = STATIC_VIBE_MODELS[id]) 
 }
 
 /** Map `GET /model-catalog?surface=vibe-code` to the model record. */
-export function modelsFromCatalog(entries, { vibeOnly = true } = {}) {
+export function modelsFromCatalog(entries, { vibeOnly = true, advertiseContext = true } = {}) {
   const out = {}
   for (const entry of entries ?? []) {
     const id = entry?.id
     if (typeof id !== 'string' || !id) continue
     if (vibeOnly && isApiSurfaceModel(id)) continue
     if (vibeOnly && typeof entry.surface === 'string' && !/vibe/i.test(entry.surface)) continue
-    out[id] = toOpenCodeModel(id, entry, STATIC_VIBE_MODELS[id])
+    out[id] = toOpenCodeModel(id, entry, STATIC_VIBE_MODELS[id], { advertiseContext })
   }
   return out
 }
 
 /** Map `GET /models`, keeping only ids that resolve to the Vibe surface. */
-export function modelsFromList(entries, { vibeOnly = true } = {}) {
+export function modelsFromList(entries, { vibeOnly = true, advertiseContext = true } = {}) {
   const out = {}
   for (const entry of entries ?? []) {
     const id = entry?.id
@@ -363,7 +422,7 @@ export function modelsFromList(entries, { vibeOnly = true } = {}) {
     const knownId = names.find((name) => STATIC_VIBE_MODELS[name])
     if (vibeOnly && !knownId) continue
     const known = knownId ? STATIC_VIBE_MODELS[knownId] : undefined
-    out[id] = toOpenCodeModel(id, { ...entry, label: entry.name ?? known?.name }, known)
+    out[id] = toOpenCodeModel(id, { ...entry, label: entry.name ?? known?.name }, known, { advertiseContext })
   }
   return out
 }
@@ -395,20 +454,21 @@ export async function loadModels({ key, keyType = 'unknown', signal, options = {
   const base = baseUrlOf(options)
   const fetchImpl = options.fetch ?? globalThis.fetch
   const vibeOnly = !(keyType === 'api' && options.includeApiSurface === true)
+  const advertiseContext = options.advertiseContext !== false
   const opts = signal ? { ...options, signal } : options
 
   if (key) {
     const catalog = await getJson(fetchImpl, `${base}/model-catalog?surface=vibe-code`, key, opts)
     if (Array.isArray(catalog?.models) && catalog.models.length) {
-      return withCliAliases(modelsFromCatalog(catalog.models, { vibeOnly }), vibeOnly)
+      return withCliAliases(modelsFromCatalog(catalog.models, { vibeOnly, advertiseContext }), vibeOnly, { advertiseContext })
     }
     const list = await getJson(fetchImpl, `${base}/models`, key, opts)
     if (Array.isArray(list?.data) && list.data.length) {
-      return withCliAliases(modelsFromList(list.data, { vibeOnly }), vibeOnly)
+      return withCliAliases(modelsFromList(list.data, { vibeOnly, advertiseContext }), vibeOnly, { advertiseContext })
     }
   }
   if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
-  return markFallback(cloneStaticModels())
+  return markFallback(cloneStaticModels({ advertiseContext }))
 }
 
 /**

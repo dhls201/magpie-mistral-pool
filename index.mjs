@@ -38,6 +38,7 @@ import {
   loadModels,
   markFallback,
   sanitizeHeaders,
+  shapeModels,
 } from './src/core.mjs'
 import { mistralBody } from './src/thinking.mjs'
 import {
@@ -226,11 +227,13 @@ export async function server(input = {}, options = {}) {
     return value
   }
 
-  const modelOptions = () => ({
+  const modelOptions = ({ keyType } = {}) => ({
     baseUrl,
     fetch: httpFetch,
     userAgent: options.userAgent,
     includeApiSurface: readBoolOption('include_api_surface', options.includeApiSurface),
+    advertiseContext:
+      contextShaping() && engine !== 'direct' && !(engine === 'auto' && keyType === 'api'),
     modelsTimeoutMs: options.modelsTimeoutMs,
   })
 
@@ -352,6 +355,7 @@ export async function server(input = {}, options = {}) {
 
   // auto only: the escape hatch for users who never want the $30 pool touched.
   const disableAcpFallback = () => readBoolOption('disable_acp_fallback', options.disableAcpFallback)
+  const contextShaping = () => readBoolOption('context_shaping', options.contextShaping ?? true)
 
   const authOptions = [
     {
@@ -446,6 +450,7 @@ export async function server(input = {}, options = {}) {
     async config(cfg) {
       cfg.provider ??= {}
       const was = cfg.provider[providerId] ?? {}
+      const advertiseContext = contextShaping() && engine !== 'direct'
       cfg.provider[providerId] = {
         ...was,
         name:
@@ -463,7 +468,9 @@ export async function server(input = {}, options = {}) {
                 : `Mistral Vibe (Auto · ${providerId})`),
         npm: '@ai-sdk/openai-compatible',
         api: baseUrl,
-        models: was.models ?? cloneStaticModels(),
+        models: was.models
+          ? shapeModels(was.models, { advertiseContext })
+          : cloneStaticModels({ advertiseContext }),
       }
     },
 
@@ -604,9 +611,19 @@ export async function server(input = {}, options = {}) {
       id: providerId,
       async models(provider, { auth, signal } = {}) {
         const key = keyOf(auth)
-        if (!key) return provider?.models ?? markFallback(cloneStaticModels())
+        if (!key) {
+          const advertiseContext = contextShaping() && engine !== 'direct'
+          return provider?.models
+            ? shapeModels(provider.models, { advertiseContext })
+            : markFallback(cloneStaticModels({ advertiseContext }))
+        }
         const info = await keyInfoOf(key, signal)
-        return loadModels({ key, keyType: info.keyType, signal, options: modelOptions() })
+        return loadModels({
+          key,
+          keyType: info.keyType,
+          signal,
+          options: modelOptions({ keyType: info.keyType }),
+        })
       },
     },
 
