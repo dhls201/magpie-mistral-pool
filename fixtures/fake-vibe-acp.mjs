@@ -91,6 +91,15 @@ function promptText(params) {
 async function prompt(rpcId, params) {
   const text = promptText(params)
   const turn = ++promptSeq
+  if (text.includes('TRIGGER_STDERR')) {
+    // Put the key so that it straddles the last-300-character cut: redaction
+    // must happen on the full buffer, not after truncation.
+    const key = String(process.env.MISTRAL_API_KEY ?? '')
+    process.stderr.write(`${'x'.repeat(500)}${key}${'y'.repeat(296)}\n`)
+    setTimeout(() => process.exit(1), 50)
+    return
+  }
+
   if (text.includes('TRIGGER_402')) {
     send({ id: rpcId, error: { code: -32000, message: 'Provider billing denied (HTTP 402): API budget exhausted' } })
     return

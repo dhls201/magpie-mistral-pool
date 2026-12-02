@@ -166,6 +166,18 @@ export class AcpBridge {
     return this.options.debug === true
   }
 
+  // The child inherits MISTRAL_API_KEY. Anything it prints to stderr may echo
+  // that key (a traceback, a debug dump), and both the debug log and the
+  // ACP_CLOSED message are truncated, so redaction has to happen on the full
+  // buffer before slicing. Short keys are left alone: redacting an 8-char test
+  // placeholder everywhere would make ordinary words unreadable.
+  #redact(text) {
+    const value = String(text ?? '')
+    const secret = typeof this.apiKey === 'string' ? this.apiKey : ''
+    if (secret.length < 8) return value
+    return value.split(secret).join('[redacted]')
+  }
+
   async dispose() {
     clearInterval(this.sweeper)
     unregisterLive(this)
@@ -493,7 +505,9 @@ export class AcpBridge {
       child.stderr?.setEncoding?.('utf8')
       child.stderr?.on('data', (value) => {
         stderr = (stderr + String(value)).slice(-8_192)
-        if (this.#debugEnabled()) this.log?.('debug', `vibe-acp stderr: ${String(value).slice(0, 400)}`)
+        if (this.#debugEnabled()) {
+          this.log?.('debug', `vibe-acp stderr: ${this.#redact(stderr).slice(-400)}`)
+        }
       })
 
       const peer = new JsonRpcPeer(child.stdout, child.stdin, {
@@ -504,7 +518,11 @@ export class AcpBridge {
         onClose: (error) => {
           conv.alive = false
           if (conv.turn && !conv.turn.settled) {
-            conv.turn.fail(new AcpError(`${error.message}${stderr ? `: ${stderr.slice(-300).trim()}` : ''}`, 'ACP_CLOSED', 502))
+            conv.turn.fail(new AcpError(
+              `${error.message}${stderr ? `: ${this.#redact(stderr).slice(-300).trim()}` : ''}`,
+              'ACP_CLOSED',
+              502,
+            ))
           }
         },
       })

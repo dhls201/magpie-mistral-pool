@@ -1328,6 +1328,47 @@ test('acp logs a one-time note that temperature/max_tokens are ignored', async (
   }
 })
 
+test('stderr diagnostics redact the API key before truncation', async () => {
+  const logs = []
+  const acp = new AcpBridge({
+    apiKey: 'test-key',
+    options: {
+      vibeAcpPath: process.execPath,
+      vibeAcpArgs: [fake],
+      sourceVibeHome: emptyHome,
+      sessionsDir: join(tmpdir(), 'magpie-acp-test-sessions'),
+      firstOutputMs: 5_000,
+      idleMs: 5_000,
+      debug: true,
+    },
+    log: (level, message) => logs.push(`${level}:${message}`),
+  })
+  try {
+    let error
+    try {
+      await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+        session: 'stderr-1',
+        payload: payload({
+          messages: [{ role: 'user', content: 'TRIGGER_STDERR go' }],
+          stream: false,
+        }),
+      }))
+    } catch (thrown) {
+      error = thrown
+    }
+    assert.ok(error, 'the bridge must surface the closed child')
+    assert.equal(error.code, 'ACP_CLOSED')
+    assert.equal(error.status, 502)
+    assert.ok(!error.message.includes('test-key'), error.message)
+    assert.match(error.message, /ACP stream ended/)
+    const joined = logs.join('\n')
+    assert.ok(!joined.includes('test-key'), joined)
+    assert.match(joined, /\[redacted\]/)
+  } finally {
+    await acp.dispose()
+  }
+})
+
 test('jsonrpc isolates a failing notification handler from the stream callbacks', async () => {
   const input = new PassThrough()
   const output = new PassThrough()
