@@ -84,7 +84,7 @@ const keyOf = (auth) => auth?.key || auth?.access || ''
 
 // ---- one request, signed and normalized ----
 
-function createPluginFetch({ key, options, transport }) {
+function createPluginFetch({ key, options, transport, label = 'direct' }) {
   return async function pluginFetch(input, init = {}) {
     const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
     const url = request ? request.url : String(input)
@@ -116,7 +116,7 @@ function createPluginFetch({ key, options, transport }) {
     ) {
       sendInit.duplex = 'half'
     }
-    return transport.fetch(url, sendInit)
+    return transport.fetch(url, sendInit, { label })
   }
 }
 
@@ -181,7 +181,7 @@ export async function server(input = {}, options = {}) {
   // Everything, control plane included, goes through the same transport, so
   // a configured proxy and the keepalive agent cover whoami, billing and the
   // sign-in flow too. A test-supplied fetch is the transport's impl.
-  const httpFetch = (url, init) => transport.fetch(url, init)
+  const httpFetch = (url, init) => transport.fetch(url, init, { label: 'control-plane' })
 
   // The control plane (sign-in, poll, exchange, whoami) speaks as the CLI. A
   // user-configured agent always wins; chat requests never get one at all.

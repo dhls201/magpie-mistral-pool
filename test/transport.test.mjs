@@ -320,3 +320,127 @@ test('a pre-resolved proxy reaches the ProxyAgent without a second lookup', asyn
   assert.deepEqual(seen.map((entry) => entry.kind), ['proxy', 'agent'])
   assert.equal(seen[0].options.uri, 'http://127.0.0.1:7896')
 })
+
+test('a transport failure names the channel that hit it', async () => {
+  const logs = []
+  const transport = createTransport({
+    fetchImpl: async () => {
+      const error = new Error('socket hang up')
+      error.code = 'ECONNRESET'
+      throw error
+    },
+    logger: (level, message) => logs.push(`${level}: ${message}`),
+  })
+  await assert.rejects(
+    transport.fetch('http://mock/v1/chat/completions', {}, { label: 'direct' }),
+    (error) => error.code === 'TRANSPORT_RESET',
+  )
+  assert.deepEqual(logs, [
+    'warn: direct: request failed before headers: TRANSPORT_RESET (Connection reset: socket hang up)',
+  ])
+})
+
+test('a mid-reply stream reset is logged with elapsed time and bytes', async () => {
+  const logs = []
+  const chunk = encoder.encode('data: one\n\n')
+  let pulled = false
+  const body = new ReadableStream({
+    pull(controller) {
+      if (pulled) {
+        const error = new Error('socket hang up')
+        error.code = 'ECONNRESET'
+        controller.error(error)
+        return
+      }
+      pulled = true
+      controller.enqueue(chunk)
+    },
+  })
+  const transport = createTransport({
+    fetchImpl: async () => new Response(body),
+    firstOutputMs: 1_000,
+    idleMs: 5_000,
+    logger: (level, message) => logs.push(`${level}: ${message}`),
+  })
+  const response = await transport.fetch('http://mock/v1/chat/completions', {}, { label: 'direct' })
+  const reader = response.body.getReader()
+  assert.equal(decoder.decode((await reader.read()).value), 'data: one\n\n')
+  await assert.rejects(reader.read(), (error) => error.code === 'TRANSPORT_RESET')
+  assert.equal(logs.length, 1)
+  assert.match(
+    logs[0],
+    new RegExp(
+      `^warn: direct: stream broke mid-reply after \\d+ms \\(${chunk.byteLength} bytes forwarded\\): TRANSPORT_RESET \\(Connection reset: socket hang up\\)$`,
+    ),
+  )
+})
+
+test('an idle stream logs the channel and byte count before failing', async () => {
+  const logs = []
+  const chunk = encoder.encode('data: one\n\n')
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(chunk)
+    },
+  })
+  const transport = createTransport({
+    fetchImpl: async () => new Response(body),
+    firstOutputMs: 1_000,
+    idleMs: 25,
+    logger: (level, message) => logs.push(`${level}: ${message}`),
+  })
+  const response = await transport.fetch('http://mock/v1/chat/completions', {}, { label: 'control-plane' })
+  const reader = response.body.getReader()
+  await reader.read()
+  await assert.rejects(reader.read(), (error) => error.code === 'TRANSPORT_TIMEOUT_IDLE')
+  assert.deepEqual(logs, [
+    `warn: control-plane: stream idle for 25ms after ${chunk.byteLength} bytes`,
+  ])
+})
+
+test('a caller abort before headers is not logged as a transport failure', async () => {
+  const logs = []
+  const transport = createTransport({
+    firstOutputMs: 5_000,
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })
+      }),
+    logger: (level, message) => logs.push(`${level}: ${message}`),
+  })
+  const controller = new AbortController()
+  const pending = transport.fetch(
+    'http://mock/v1/chat/completions',
+    { signal: controller.signal },
+    { label: 'direct' },
+  )
+  setTimeout(() => controller.abort(new DOMException('stop', 'AbortError')), 10)
+  await assert.rejects(pending, (error) => error.name === 'AbortError')
+  assert.deepEqual(logs, [])
+})
+
+test('a caller abort mid-stream is not logged as a transport failure', async () => {
+  const logs = []
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('x'))
+    },
+  })
+  const transport = createTransport({
+    fetchImpl: async () => new Response(body),
+    firstOutputMs: 1_000,
+    idleMs: 5_000,
+    logger: (level, message) => logs.push(`${level}: ${message}`),
+  })
+  const controller = new AbortController()
+  const response = await transport.fetch(
+    'http://mock/v1/chat/completions',
+    { signal: controller.signal },
+    { label: 'direct' },
+  )
+  const reader = response.body.getReader()
+  await reader.read()
+  setTimeout(() => controller.abort(new DOMException('stop', 'AbortError')), 10)
+  await assert.rejects(reader.read(), (error) => error.name === 'AbortError')
+  assert.deepEqual(logs, [])
+})

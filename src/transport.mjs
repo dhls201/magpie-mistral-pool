@@ -120,7 +120,12 @@ export function createTransport({
     return pending
   }
 
-  const fetch = async (url, init = {}) => {
+  const fetch = async (url, init = {}, meta = {}) => {
+    // `label` names the caller of this transport (e.g. "direct", "control-plane")
+    // so a transport failure is attributable to the engine/channel that hit it,
+    // even after the fact and even when the ACP debug toggle is off.
+    const label = typeof meta?.label === 'string' ? meta.label : ''
+    const labelPrefix = label ? `${label}: ` : ''
     // A local target must stay direct even when a proxy is configured: the
     // plugin's own smoke tests and any self-hosted endpoint live on loopback.
     const useProxy = Boolean(proxy) && !shouldBypassProxy(url, bypass)
@@ -132,13 +137,22 @@ export function createTransport({
           firstOutputMs,
           idleMs,
           proxy: bun && useProxy ? proxy : undefined,
+          label,
+          logger,
         })
       } catch (error) {
         const retryable = error?.code === 'TRANSPORT_RESET' || error?.code === 'TRANSPORT_NETWORK'
         const streamBody = init?.body && typeof init.body === 'object' && typeof init.body.getReader === 'function'
-        if (!retryable || streamBody || attempt >= maxRetriesBeforeFirstByte || init?.signal?.aborted) throw error
+        if (!retryable || streamBody || attempt >= maxRetriesBeforeFirstByte || init?.signal?.aborted) {
+          // A caller abort is not a transport failure; only a real drop is worth
+          // a warn. This is the "died before any header" side of the pipeline.
+          if (!init?.signal?.aborted) {
+            logger?.('warn', `${labelPrefix}request failed before headers: ${error?.code ?? 'ERROR'}${error?.message ? ` (${error.message})` : ''}`)
+          }
+          throw error
+        }
         attempt += 1
-        logger?.('warn', `retrying request after ${error.code} (${attempt}/${maxRetriesBeforeFirstByte})`)
+        logger?.('warn', `${labelPrefix}retrying request after ${error.code} (${attempt}/${maxRetriesBeforeFirstByte})`)
         await sleepWithSignal(Math.min(250 * attempt, 1_000), init?.signal)
       }
     }
@@ -165,7 +179,7 @@ function sleepWithSignal(ms, signal) {
   })
 }
 
-async function fetchOnce(impl, dispatcher, url, init, { firstOutputMs, idleMs, proxy }) {
+async function fetchOnce(impl, dispatcher, url, init, { firstOutputMs, idleMs, proxy, label = '', logger }) {
   const caller = init?.signal
   if (caller?.aborted) throw caller.reason ?? new DOMException('Aborted', 'AbortError')
   const controller = new AbortController()
@@ -210,14 +224,20 @@ async function fetchOnce(impl, dispatcher, url, init, { firstOutputMs, idleMs, p
     reader: response.body.getReader(),
     idleMs,
     cleanup,
+    label,
+    logger,
+    startedAt: Date.now(),
   })
 }
 
-function wrapBody(response, { controller, reader, idleMs, cleanup }) {
+function wrapBody(response, { controller, reader, idleMs, cleanup, label = '', logger, startedAt }) {
   let idleTimer = null
   let finished = false
   let failure = null
   let controllerRef = null
+  let bytes = 0
+  const labelPrefix = label ? `${label}: ` : ''
+  const begin = startedAt ?? Date.now()
 
   const clearIdle = () => {
     if (idleTimer) {
@@ -253,7 +273,10 @@ function wrapBody(response, { controller, reader, idleMs, cleanup }) {
 
   const armIdle = () => {
     clearIdle()
-    idleTimer = setTimeout(() => fail(new TransportTimeoutError('stream-idle', idleMs)), idleMs)
+    idleTimer = setTimeout(() => {
+      logger?.('warn', `${labelPrefix}stream idle for ${idleMs}ms after ${bytes} bytes`)
+      fail(new TransportTimeoutError('stream-idle', idleMs))
+    }, idleMs)
   }
 
   const stream = new ReadableStream({
@@ -277,6 +300,7 @@ function wrapBody(response, { controller, reader, idleMs, cleanup }) {
           } catch {}
         } else {
           const wrapped = classify(error)
+          logger?.('warn', `${labelPrefix}stream broke mid-reply after ${Date.now() - begin}ms (${bytes} bytes forwarded): ${wrapped.code}${wrapped.message ? ` (${wrapped.message})` : ''}`)
           finish()
           try {
             ctrl.error(wrapped)
@@ -294,6 +318,7 @@ function wrapBody(response, { controller, reader, idleMs, cleanup }) {
         return
       }
       try {
+        bytes += result.value?.byteLength ?? 0
         ctrl.enqueue(result.value)
       } catch {
         finish()
