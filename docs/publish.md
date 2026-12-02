@@ -8,10 +8,10 @@
 | --- | --- |
 | 代码仓库 | `D:\workspaceAI\magpie-mistral-pool`，分支 `main` |
 | 远端 | <https://github.com/zhuangzm/magpie-mistral-pool>，**Public**，默认分支 `main`，topic `magpie-plugin` |
-| npm 名 | `@solary/magpie-mistral-pool`，版本 `0.2.3`（**尚未发布，可选通道**；当前以 GitHub 分发） |
+| npm 名 | `@solary/magpie-mistral-pool`，版本 `0.2.4`（**尚未发布，可选通道**；当前以 GitHub 分发） |
 | Magpie 插件名 | `Mistral Vibe (honest)`；provider `mistral-vibe`（第二条入口 `mistral-vibe-api`） |
-| 已就绪 | 中英双 README（`README.md` / `README.en.md`）、MIT LICENSE、`magpie.*` 元数据、CI（ubuntu/windows/macos × node 20/22/24）、`v0.1.0`–`v0.2.3` 的 tag 与 Release（最新 `v0.2.3`） |
-| 已验证 | `node --test` 181/181（进程自行退出，`0.2.3` 安装副本复跑同为 181/181）；`npm pack --dry-run` 21 文件 / 83.5 kB（解包 263.6 kB），不含 `docs/`、`test/`、`fixtures/`、`scripts/`、实验 JSON；CI 三平台 × node 20/22/24 共 9 个 job 全绿（`0.2.3` 已于 GitHub Actions run `46657391888` 实测确认） |
+| 已就绪 | 中英双 README（`README.md` / `README.en.md`）、MIT LICENSE、`magpie.*` 元数据、CI（ubuntu/windows/macos × node 20/22/24）、`v0.1.0`–`v0.2.4` 的 tag 与 Release（最新 `v0.2.4`） |
+| 已验证 | `node --test` 207/207（进程自行退出）；`npm pack --dry-run` 21 文件 / 87.4 kB（解包 276.2 kB），不含 `docs/`、`test/`、`fixtures/`、`scripts/`、实验 JSON；CI 三平台 × node 20/22/24 共 9 个 job（`0.2.3` 已于 GitHub Actions run `46657391888` 实测确认；`0.2.4` 推送后盯 9 个 job） |
 | 待完成 | Discover 收录（topic 已加，等 `tagged` cron 下一次跑到）、市场 `registry.json` 精编 entry（可选） |
 
 ## 1. 推到 GitHub（已完成）
@@ -40,7 +40,7 @@ git rev-parse HEAD; git rev-parse origin/main
 
 ## 2. 打 tag 与 Release（已完成）
 
-tag `v0.1.0`（annotated）已指向 `346b793` 并推上远端，Release `v0.1.0` 已发布，正文取自 `docs/release-notes-v0.1.0.md`。**当前最新为 `v0.2.3`**；下列命令留作历史示例，重打时把版本号换成要发的那个：
+tag `v0.1.0`（annotated）已指向 `346b793` 并推上远端，Release `v0.1.0` 已发布，正文取自 `docs/release-notes-v0.1.0.md`。**当前最新为 `v0.2.4`**；下列命令留作历史示例，重打时把版本号换成要发的那个：
 
 ```powershell
 git tag -a v0.1.0 -m "0.1.0: honest direct engine + ACP engine"
