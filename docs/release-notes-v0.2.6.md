@@ -6,7 +6,7 @@
 
 - 问题：回环 Streamable-HTTP MCP listener 在鉴权之前先对请求目标做 `new URL`。`GET //[`、`//%5B` 这类写法会让 `new URL` 抛错，而 `void this.#handle()` 没有 `.catch` —— 本机任意进程**无需 Bearer secret** 就能把宿主进程打崩（Node 24.12 实测 `exit 1`，栈指向 `src/acp/mcp.mjs`）。
 - 修复：`new URL` 挪进 `try/catch`、`#handle` 外层补 `.catch`、`writeJson` 前置检查 `headersSent`/`destroyed`（SSE 头已发出时只 `res.destroy()`），并挂持久 `server.on('error')`。畸形目标一律回 `400` 且进程存活，随后的 `tools/list` 仍 `200`。
-- 回归：每条畸形变体在**独立子进程**、无 `unhandledRejection` 处理器下断言三件事：拿到 `400`、进程未退出、带正确 Bearer 的 `tools/list` 仍成功。用能真正穿过解析器的变体（`GET  //[` 两个空格、普通 `fetch('//%5B')`），不用「缺 Host / LF-only / 前导空格」那些解析器先拒的 `400` 样例。Node 下通过；另用 Bun 1.4.5 补测，四个变体都不崩、`tools/list` 200。
+- 回归：每条畸形变体在**独立子进程**、无 `unhandledRejection` 处理器下断言三件事：拿到 `400`、进程未退出、带正确 Bearer 的 `tools/list` 仍成功。用能真正穿过解析器的变体（`GET  //[` 两个空格、普通 `fetch('//%5B')`），不用「缺 Host / LF-only / 前导空格」那些解析器先拒的 `400` 样例。Node 下通过；另用 Bun 1.4.5（Windows x64）实测：四个变体进程均不崩、`tools/list` 均 200，`two-spaces`/`pct-5b-raw`/`std-with-host` 回 400，`pct-5b-fetch` 回 404（Bun 的 fetch 规范化了目标，差异只在状态码，不影响存活与继续服务）。
 
 ## B. 没有 `vibe-acp` 时自动安装钉版本官方构建（I-2）
 
@@ -14,6 +14,7 @@
 - 现在在 Magpie 里点「安装」时：先下载**钉死 `v3.2.0`、逐平台校验 SHA-256** 的官方 `vibe-acp` 资产，流式校验后解包到插件自己的数据目录（`~/.magpie-mistral-pool/vibe-acp/...`，不写进 PATH）；校验失败**绝不落盘、绝不执行**，也不会在失败后退到更弱的供应链，下载失败才回退 `uv tool install`。
 - 查找顺序：`options.vibeAcpPath` → 用户自己 `uv tool install` 的副本 → 插件自装副本（最后兜底）。自装副本永远排在用户已装副本之后，装好即清掉「不可用」冷却与探针缓存，可立即使用。
 - 五个平台 SHA-256 与社区安装器、GitHub Releases API 的 `digest`（本会话单次核对，非 Mistral 签名）一致；未能复核的平台不内置哈希、直接回退 `uv`。
+- **解包可移植性**：`tar` 调用改为「从归档所在目录用相对名解包」，并在 Windows 上优先用系统 `System32\tar.exe`（bsdtar）。原写法把 `C:\...` 绝对路径直接交给 `tar`，当 Git 的 GNU tar（1.35）排在 System32 之前时，它会把盘符冒号当成远程主机、报 `Cannot connect to C:` 而解包失败（已在本机 GNU tar 1.35 复现）；修复后 Windows 走 bsdtar（还支持 release 的 `.zip`），其它平台用相对名 GNU/bsdtar 均可。
 
 ## C. 登录 URL 同源与路径校验（I-3）
 
@@ -33,8 +34,8 @@
 
 ## 验证
 
-- `npm test`：**249 / 249** 通过（0.2.5 基线 220 + I-1/I-2/I-3/I-4 与 O-1 回归），进程自行退出，零网络零配额。
-- `npm pack --dry-run`：22 文件 / 98.9 kB（解包 311.3 kB），不含 `docs/`、`test/`、`fixtures/`、`scripts/` 与实验 JSON。
+- `npm test`：**250 / 250** 通过（0.2.5 基线 220 + I-1/I-2/I-3/I-4 与 O-1 回归，含 tar 可移植性用例），进程自行退出，零网络零配额；并在「Git GNU tar 1.35 排在 System32 之前」的 PATH 下复跑，仍全绿。
+- `npm pack --dry-run`：22 文件 / 99.2 kB（解包 312.3 kB），不含 `docs/`、`test/`、`fixtures/`、`scripts/` 与实验 JSON。
 - CI：三平台（ubuntu / windows / macos）× node 20/22/24，共 9 个 job。
 
 ## 分发说明
