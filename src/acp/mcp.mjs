@@ -35,12 +35,41 @@ async function readBody(req) {
 }
 
 function writeJson(res, status, value) {
+  // The malformed-target path resolves before any header is written, but a
+  // handler can still race a client disconnect or an already-finished stream.
+  // Writing again would throw ERR_STREAM_WRITE_AFTER_END out of an async
+  // handler; guard here so a dead socket never turns into a host crash.
+  if (res.headersSent || res.writableEnded || res.destroyed) {
+    if (!res.writableEnded && !res.destroyed) {
+      try { res.destroy() } catch {}
+    }
+    return false
+  }
   const body = JSON.stringify(value)
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': Buffer.byteLength(body),
-  })
-  res.end(body)
+  try {
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(body),
+    })
+    res.end(body)
+    return true
+  } catch {
+    try { res.destroy() } catch {}
+    return false
+  }
+}
+
+// A request target like `//[` or `//%5B` reaches the handler on Node's HTTP
+// parser even though `new URL()` cannot parse it. That throw used to escape an
+// async handler and kill the whole host process before the Bearer check, so
+// any local process could take Magpie down without a secret. Parse defensively
+// and answer 400 instead.
+function parseRequestUrl(rawUrl) {
+  try {
+    return new URL(rawUrl ?? '/', 'http://127.0.0.1')
+  } catch {
+    return null
+  }
 }
 
 function writeEvent(res, value) {
@@ -79,7 +108,7 @@ export class McpBridge {
 
   async #listenOnce() {
     const server = createServer((req, res) => {
-      void this.#handle(req, res)
+      this.#dispatch(req, res)
     })
     server.keepAliveTimeout = 0
     server.requestTimeout = 0
@@ -99,6 +128,32 @@ export class McpBridge {
     const address = server.address()
     this.port = typeof address === 'object' && address ? address.port : 0
     this.server = server
+    // A persistent listener: without one, any later 'error' (EMFILE, a bad
+    // accept, …) is an uncaught exception that takes the host down. Log it and
+    // leave the bridge to the owner's own dispose path; never crash the process.
+    server.on('error', (error) => {
+      this.log?.('warn', `mcp listener error: ${error?.message ?? error}`)
+    })
+  }
+
+  // Every async request settles through here: a rejection must become a 500 (or
+  // a destroyed socket when headers already went out), never an unhandled
+  // rejection in the host.
+  #dispatch(req, res) {
+    Promise.resolve()
+      .then(() => this.#handle(req, res))
+      .catch((error) => {
+        this.log?.('warn', `mcp request failed: ${error?.message ?? error}`)
+        if (res.headersSent || res.writableEnded) {
+          try { res.destroy() } catch {}
+          return
+        }
+        writeJson(res, 500, {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32603, message: 'Internal error' },
+        })
+      })
   }
 
   mountSession(tenantKey) {
@@ -126,7 +181,15 @@ export class McpBridge {
   }
 
   async #handle(req, res) {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const url = parseRequestUrl(req.url)
+    if (url === null) {
+      writeJson(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Bad request target' },
+      })
+      return
+    }
     const segments = url.pathname.split('/').filter(Boolean)
     const tenantKey = segments[1]
     if (segments[0] !== 'mcp' || segments.length !== 2 || !tenantKey) {
