@@ -677,6 +677,20 @@ test('engine acp exposes auth.cli that detects the vibe-acp binary', async () =>
   assert.equal(direct.auth.cli, undefined)
 })
 
+test('auth.cli.install does not download when a CLI is already available', async () => {
+  const state = mockServer()
+  let downloads = 0
+  const hooks = await server({}, {
+    ...optionsFor(state),
+    engine: 'acp',
+    vibeAcpPath: process.execPath,
+    vibeAcpArgs: ['-e', 'process.exit(0)'],
+    fetch: (url, init) => { downloads += 1; return state.fetchImpl(url, init) },
+  })
+  await hooks.auth.cli.install({})
+  assert.equal(downloads, 0)
+})
+
 test('auth.methods carry Chinese labels', async () => {
   const hooks = await server({}, {})
   const [oauth, api] = hooks.auth.methods

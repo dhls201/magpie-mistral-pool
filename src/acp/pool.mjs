@@ -113,8 +113,8 @@ export function createBridgePool({
   }
 }
 
-/** Does vibe-acp --version exit 0? Never throws; 5 s ceiling. */
-export function probeCliInstalled({ vibeAcpPath, vibeAcpArgs } = {}) {
+/** Does vibe-acp --version exit 0? Never throws; 5 s ceiling (20 s after an install). */
+export function probeCliInstalled({ vibeAcpPath, vibeAcpArgs, timeoutMs = 5_000 } = {}) {
   return new Promise((resolve) => {
     const binary = resolveVibeAcp(vibeAcpPath)
     const baseArgs = Array.isArray(vibeAcpArgs) ? vibeAcpArgs.map(String) : []
@@ -134,7 +134,7 @@ export function probeCliInstalled({ vibeAcpPath, vibeAcpArgs } = {}) {
     const timer = setTimeout(() => {
       try { child.kill('SIGKILL') } catch {}
       done(false)
-    }, 5_000)
+    }, Number(timeoutMs) > 0 ? Number(timeoutMs) : 5_000)
     timer.unref?.()
     const done = (ok) => {
       if (settled) return

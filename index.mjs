@@ -76,6 +76,7 @@ import {
   resolveEngine,
 } from './src/auto.mjs'
 import { createBridgePool, probeCliInstalled } from './src/acp/pool.mjs'
+import { installVibeAcp } from './src/acp/install.mjs'
 
 const KEY_TYPE_TTL_MS = 10 * 60 * 1_000
 
@@ -376,6 +377,36 @@ export async function server(input = {}, options = {}) {
         manual: 'Install Mistral Vibe CLI: uv tool install --python 3.14 mistral-vibe (or set options.vibeAcpPath)',
         installed: () => probeAcp(),
         install: async ({ signal } = {}) => {
+          if (await probeAcp()) return
+          // 1) The pinned, checksum-verified release, through the plugin's
+          //    resolved-proxy transport (never a bare global fetch that would
+          //    ignore the proxy the sockets already use).
+          let pinnedError
+          try {
+            await installVibeAcp({ signal, fetch: httpFetch, log })
+          } catch (error) {
+            if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+            // A checksum mismatch means these bytes are not the release. Do not
+            // fall back to a weaker supply chain (uv/PyPI) after that.
+            if (error?.code === 'CHECKSUM_MISMATCH') throw error
+            pinnedError = error
+            log('warn', `pinned vibe-acp install failed (${error?.code ?? error?.message ?? error}); trying uv`)
+          }
+          if (!pinnedError) {
+            // A freshly unpacked 100 MB binary may need more than the usual 5 s
+            // to answer --version the first time.
+            const installed = await probeCliInstalled({
+              vibeAcpPath: options.vibeAcpPath,
+              vibeAcpArgs: options.vibeAcpArgs,
+              timeoutMs: 20_000,
+            })
+            if (installed) {
+              acpUnavailableUntil = 0
+              acpBinaryProbe = null
+              return
+            }
+          }
+          // 2) The uv fallback the plugin has always used.
           await new Promise((resolve, reject) => {
             const childEnv = { ...process.env }
             if (resolvedProxy.proxy) {
