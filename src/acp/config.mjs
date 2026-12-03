@@ -19,6 +19,7 @@ import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { resolveStaticModel, vibeWindowOf } from '../core.mjs'
 import { LOOPBACK_NO_PROXY, PROXY_VARS, parseNoProxy, resolveProxy } from '../proxy.mjs'
+import { ownVibeAcpPath } from './install.mjs'
 
 const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
@@ -414,6 +415,11 @@ export function resolveVibeAcp(explicit, {
       resolvedAcpCache = localExe
       return localExe
     }
+    const own = ownVibeAcpPath({ env, home, platform })
+    if (isExecutableFile(own, platform)) {
+      resolvedAcpCache = own
+      return own
+    }
     return 'vibe-acp'
   }
   for (const candidate of [
@@ -425,6 +431,11 @@ export function resolveVibeAcp(explicit, {
       resolvedAcpCache = candidate
       return candidate
     }
+  }
+  const own = ownVibeAcpPath({ env, home, platform })
+  if (isExecutableFile(own, platform)) {
+    resolvedAcpCache = own
+    return own
   }
   return 'vibe-acp'
 }

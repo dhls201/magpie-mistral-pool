@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { AcpBridge } from '../src/acp/runtime.mjs'
 import { buildChildEnv, cmdShimArgv, prepareVibeHome, pruneSessionsDir, resolveModelSpec, resolveVibeAcp, stableSessionsDir } from '../src/acp/config.mjs'
 import { findExecutableInPath, isVibeAcpAvailable } from '../src/acp/config.mjs'
+import { ownVibeAcpPath } from '../src/acp/install.mjs'
 import { JsonRpcPeer } from '../src/acp/jsonrpc.mjs'
 import { DEFAULT_MAX_REPLAY_BYTES, buildReplayText, positiveBudget, toPromptBlocks } from '../src/acp/openai.mjs'
 
@@ -1473,6 +1474,73 @@ test('resolveVibeAcp never pins a not-found fallback', () => {
     writeFileSync(binary, '')
     found = binary
     assert.equal(resolveVibeAcp('', opts), binary, 'an install that lands later is picked up')
+  } finally {
+    if (saved !== undefined) process.env.VIBE_ACP_CMD = saved
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("resolveVibeAcp falls back to the plugin's own copy last", () => {
+  const saved = process.env.VIBE_ACP_CMD
+  delete process.env.VIBE_ACP_CMD
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-acp-own-'))
+  try {
+    const ownDir = join(dir, '.magpie-mistral-pool', 'vibe-acp', '3.2.0')
+    const own = join(ownDir, 'vibe-acp.exe')
+    mkdirSync(ownDir, { recursive: true })
+    writeFileSync(own, '')
+    const opts = { platform: 'win32', probe: () => '', pathLookup: () => undefined, home: dir }
+    assert.equal(resolveVibeAcp('', opts), own)
+  } finally {
+    if (saved !== undefined) process.env.VIBE_ACP_CMD = saved
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("resolveVibeAcp prefers a user's own copy over the plugin's copy", () => {
+  const saved = process.env.VIBE_ACP_CMD
+  delete process.env.VIBE_ACP_CMD
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-acp-user-'))
+  try {
+    const userDir = join(dir, '.local', 'bin')
+    mkdirSync(userDir, { recursive: true })
+    const user = join(userDir, 'vibe-acp.exe')
+    writeFileSync(user, '')
+    const ownDir = join(dir, '.magpie-mistral-pool', 'vibe-acp', '3.2.0')
+    mkdirSync(ownDir, { recursive: true })
+    writeFileSync(join(ownDir, 'vibe-acp.exe'), '')
+    const opts = { platform: 'win32', probe: () => '', pathLookup: () => undefined, home: dir }
+    assert.equal(resolveVibeAcp('', opts), user)
+  } finally {
+    if (saved !== undefined) process.env.VIBE_ACP_CMD = saved
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('ownVibeAcpPath honours MAGPIE_MISTRAL_POOL_HOME', () => {
+  const root = mkdtempSync(join(tmpdir(), 'magpie-pool-home-'))
+  try {
+    const resolved = ownVibeAcpPath({
+      env: { MAGPIE_MISTRAL_POOL_HOME: root },
+      home: join(root, 'ignored-home'),
+      platform: 'win32',
+    })
+    assert.equal(resolved, join(root, 'vibe-acp', '3.2.0', 'vibe-acp.exe'))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("isVibeAcpAvailable sees the plugin's own copy", () => {
+  const saved = process.env.VIBE_ACP_CMD
+  delete process.env.VIBE_ACP_CMD
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-acp-own-ready-'))
+  try {
+    const ownDir = join(dir, '.magpie-mistral-pool', 'vibe-acp', '3.2.0')
+    mkdirSync(ownDir, { recursive: true })
+    writeFileSync(join(ownDir, 'vibe-acp.exe'), '')
+    const opts = { platform: 'win32', probe: () => '', env: { PATH: '' }, home: dir }
+    assert.equal(isVibeAcpAvailable('', opts), true)
   } finally {
     if (saved !== undefined) process.env.VIBE_ACP_CMD = saved
     rmSync(dir, { recursive: true, force: true })
