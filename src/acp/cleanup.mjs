@@ -32,7 +32,9 @@ let orphanCleanupScheduled = false
 export function removeRunnerDir(dir) {
   if (!dir) return
   try {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    // Windows can keep a killed child's directory handles a little past the
+    // kill; give the removal a wider window before the OS temp sweeper inherits.
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   } catch {
     // vibe-acp may still hold a file; the OS temp cleaner sweeps leftovers
   }

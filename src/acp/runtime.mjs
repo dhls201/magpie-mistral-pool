@@ -1069,7 +1069,11 @@ export class AcpBridge {
       // best effort
     }
     peer?.close(new Error('ACP session reset'))
-    killTree(child)
+    // Force-kill: this is a teardown, and removeRunnerDir() below runs right
+    // after. A graceful SIGTERM leaves the child holding its runner dir for up
+    // to the 2s SIGKILL fallback (a Windows handle-release race); forcing the
+    // tree down first releases the handles so the temp dir is really removed.
+    killTree(child, { force: true })
     conv.sessionId = undefined
     conv.serverName = undefined
     conv.fingerprint = undefined

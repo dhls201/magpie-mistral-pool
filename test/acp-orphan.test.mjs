@@ -58,6 +58,15 @@ async function waitForGone(pid, timeoutMs = 5_000) {
   }
 }
 
+async function waitUntil(predicate, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return true
+    await delay(50)
+  }
+  return predicate()
+}
+
 test('ACP reclaims an unsettled turn whose consumer vanished', async () => {
   const acp = bridge({ orphanTurnMs: 200 })
   try {
@@ -75,9 +84,10 @@ test('ACP reclaims an unsettled turn whose consumer vanished', async () => {
     conv.turn.startedAt = Date.now() - 1_000
     conv.turn.lastProgressAt = Date.now() - 1_000
     conv.lastUsed = Date.now() - 1_000
-    await delay(300)
-    assert.equal(conv.alive, false)
-    assert.equal(conv.child, undefined)
+    // Poll for the sweep instead of racing a fixed delay: a loaded runner can
+    // take longer than one 100ms tick to reclaim, and a real failure to reclaim
+    // still trips the timeout below.
+    assert.equal(await waitUntil(() => !conv.alive && !conv.child), true, 'the sweeper should reclaim the orphan')
     assert.equal(await waitForGone(child.pid), true)
     assert.equal(acp.stats.live, 0)
 
