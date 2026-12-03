@@ -50,7 +50,7 @@ import {
   usageFromBilling,
 } from './src/billing.mjs'
 import { createTransport } from './src/transport.mjs'
-import { isVibeAcpAvailable } from './src/acp/config.mjs'
+import { isVibeAcpAvailable, sourceVibeHome } from './src/acp/config.mjs'
 import { resolveProxy } from './src/proxy.mjs'
 import {
   POLL_EVERY_MS,
@@ -230,10 +230,16 @@ export async function server(input = {}, options = {}) {
     return value
   }
 
+  // Resolved once for the whole entry: the model-catalog cache reader and the
+  // ACP child's VIBE_HOME must agree on the same Vibe data root.
+  const sourceHome = options.sourceVibeHome ?? sourceVibeHome()
+
   const modelOptions = ({ keyType } = {}) => ({
     baseUrl,
     fetch: httpFetch,
     userAgent: options.userAgent,
+    // The Vibe CLI's own catalog cache, handed in once (see sourceHome below).
+    sourceVibeHome: sourceHome,
     includeApiSurface: readBoolOption('include_api_surface', options.includeApiSurface),
     advertiseContext:
       contextShaping() && engine !== 'direct' && !(engine === 'auto' && keyType === 'api'),
@@ -326,6 +332,9 @@ export async function server(input = {}, options = {}) {
         resolvedProxy,
         proxyUrl: resolvedProxy.proxy ?? 'none',
         noProxy: resolvedProxy.bypass.join(','),
+        // Same VIBE_HOME the model-catalog reader uses, so the child and the
+        // cache fallback never disagree about where Vibe keeps its files.
+        sourceVibeHome: sourceHome,
         isDebug: () => readBoolOption('acp_debug', options.debug),
       },
       log,

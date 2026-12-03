@@ -5,6 +5,9 @@
 // borrows from: MistralVibe2API's header allowlist and Vibe catalog, without
 // its User-Agent rewrite, and magpie-mistral-code's whoami/usage reads.
 
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
 export const PROVIDER = 'mistral-vibe'
 export const DEFAULT_BASE = 'https://api.mistral.ai/v1'
 export const DEFAULT_CONSOLE_BASE = 'https://console.mistral.ai'
@@ -480,6 +483,55 @@ async function getJson(fetchImpl, url, key, options) {
   }
 }
 
+// vibe-acp writes its catalog into <VIBE_HOME>/model_catalog_cache.json as a
+// per-account map: { <account>: { stored_at_timestamp (seconds), payload: { models } } }.
+// This is only a last resort, so a missing, half-written or corrupt file must
+// never throw; a successful read is kept in memory to ride out a partial write.
+const VIBE_CATALOG_TTL_SECONDS = 30 * 24 * 60 * 60
+let lastVibeCatalog = null
+
+export function resetVibeCatalogCache() {
+  lastVibeCatalog = null
+}
+
+export function readVibeCatalog({ sourceVibeHome, now = Date.now() } = {}) {
+  if (!sourceVibeHome) return null
+  let entries
+  try {
+    entries = JSON.parse(readFileSync(join(sourceVibeHome, 'model_catalog_cache.json'), 'utf8'))
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      lastVibeCatalog = null
+      return null
+    }
+    return lastVibeCatalog
+  }
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return lastVibeCatalog
+  const fresh = Object.values(entries)
+    .filter((entry) => entry && Number.isInteger(entry.stored_at_timestamp)
+      && entry.stored_at_timestamp > now / 1000 - VIBE_CATALOG_TTL_SECONDS)
+    .sort((left, right) => right.stored_at_timestamp - left.stored_at_timestamp)
+  const models = []
+  for (const entry of fresh) {
+    for (const model of Array.isArray(entry.payload?.models) ? entry.payload.models : []) {
+      if (!model || typeof model.id !== 'string' || !model.id) continue
+      if (model.requires != null) continue
+      if (model.provider != null && model.provider !== 'mistral') continue
+      if (model.capabilities?.function_calling !== true) continue
+      if (models.some((seen) => seen.id === model.id)) continue
+      const capabilities = { ...(model.capabilities ?? {}) }
+      // The CLI keeps thinking tiers in parameters.reasoning (an array); the
+      // OpenCode record only carries a boolean reasoning capability.
+      if (Array.isArray(model.parameters?.reasoning) && capabilities.reasoning === undefined) {
+        capabilities.reasoning = true
+      }
+      models.push({ ...model, capabilities })
+    }
+  }
+  lastVibeCatalog = models.length ? models : null
+  return lastVibeCatalog
+}
+
 /**
  * The account's own model list: the Vibe catalog first, then /v1/models, then
  * the static surface. A Vibe or unknown key never sees API-surface models;
@@ -503,6 +555,14 @@ export async function loadModels({ key, keyType = 'unknown', signal, options = {
     }
   }
   if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+  const cached = readVibeCatalog({ sourceVibeHome: options.sourceVibeHome })
+  if (cached) {
+    return markFallback(withCliAliases(
+      modelsFromCatalog(cached, { vibeOnly, advertiseContext }),
+      vibeOnly,
+      { advertiseContext },
+    ))
+  }
   return markFallback(cloneStaticModels({ advertiseContext }))
 }
 

@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import {
   STATIC_VIBE_MODELS,
@@ -10,6 +13,8 @@ import {
   markFallback,
   modelsFromList,
   originOf,
+  readVibeCatalog,
+  resetVibeCatalogCache,
   resolveStaticModel,
   sanitizeHeaders,
   shapeModels,
@@ -347,4 +352,226 @@ test('loadModels marks its static fallback non-enumerably as fellBack', async ()
   assert.equal(models[Symbol.for('magpie.fellBack')], true)
   const descriptor = Object.getOwnPropertyDescriptor(models, Symbol.for('magpie.fellBack'))
   assert.equal(descriptor.enumerable, false)
+})
+
+// --- I-4: Vibe model catalog cache as a last resort -----------------------
+
+const farFuture = () => Math.floor(Date.now() / 1000) // seconds, matches the file format
+
+function makeVibeHome(entries) {
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-core-catalog-'))
+  writeFileSync(join(dir, 'model_catalog_cache.json'), JSON.stringify(entries), 'utf8')
+  return dir
+}
+
+const withVibeHome = async (entries, run) => {
+  const dir = makeVibeHome(entries)
+  try {
+    return await run(dir)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test('readVibeCatalog parses the per-account map newest-first and dedupes by id', async () => {
+  resetVibeCatalogCache()
+  const now = farFuture()
+  const catalog = await withVibeHome(
+    {
+      'acct-old': {
+        stored_at_timestamp: now - 100,
+        payload: {
+          models: [
+            { id: 'mistral-large-latest', max_context_length: 1_048_576, capabilities: { function_calling: true } },
+            { id: 'deepseek-v4-1-flash-1017', max_context_length: 1_048_576, capabilities: { function_calling: true } },
+          ],
+        },
+      },
+      'acct-new': {
+        stored_at_timestamp: now,
+        payload: {
+          models: [
+            { id: 'mistral-large-latest', max_context_length: 262_144, capabilities: { function_calling: true } },
+          ],
+        },
+      },
+    },
+    (dir) => readVibeCatalog({ sourceVibeHome: dir }),
+  )
+  assert.ok(Array.isArray(catalog))
+  const ids = catalog.map((model) => model.id).sort()
+  assert.deepEqual(ids, ['deepseek-v4-1-flash-1017', 'mistral-large-latest'])
+  // The newest account wins the duplicate id.
+  const large = catalog.find((model) => model.id === 'mistral-large-latest')
+  assert.equal(large.max_context_length, 262_144)
+})
+
+test('loadModels lists cached models when both live reads fail and marks the fallback', async () => {
+  resetVibeCatalogCache()
+  const now = farFuture()
+  await withVibeHome(
+    {
+      acct: {
+        stored_at_timestamp: now,
+        payload: {
+          models: [
+            { id: 'mistral-large-latest', max_context_length: 1_048_576, capabilities: { function_calling: true } },
+            { id: 'cached-only-model', max_context_length: 200_000, capabilities: { function_calling: true } },
+          ],
+        },
+      },
+    },
+    async (dir) => {
+      const models = await loadModels({
+        key: 'k',
+        keyType: 'vibe',
+        options: { fetch: async () => json({}, 500), sourceVibeHome: dir },
+      })
+      assert.ok(models['cached-only-model'])
+      assert.equal(models['mistral-large-latest'].limit.context, 927_334)
+      assert.equal(models[Symbol.for('magpie.fellBack')], true)
+      const descriptor = Object.getOwnPropertyDescriptor(models, Symbol.for('magpie.fellBack'))
+      assert.equal(descriptor.enumerable, false)
+    },
+  )
+})
+
+test('readVibeCatalog drops an expired cache and loadModels falls back to static', async () => {
+  resetVibeCatalogCache()
+  const stale = farFuture() - 40 * 24 * 60 * 60 // 40 days ago
+  await withVibeHome(
+    {
+      acct: {
+        stored_at_timestamp: stale,
+        payload: { models: [{ id: 'stale-model', capabilities: { function_calling: true } }] },
+      },
+    },
+    async (dir) => {
+      assert.equal(readVibeCatalog({ sourceVibeHome: dir }), null)
+      const models = await loadModels({
+        key: 'k',
+        keyType: 'vibe',
+        options: { fetch: async () => json({}, 500), sourceVibeHome: dir },
+      })
+      assert.deepEqual(Object.keys(models).sort(), Object.keys(STATIC_VIBE_MODELS).sort())
+    },
+  )
+})
+
+test('a corrupt or half-written catalog never throws', () => {
+  resetVibeCatalogCache()
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-core-broken-'))
+  try {
+    writeFileSync(join(dir, 'model_catalog_cache.json'), '{"acct": {"stored_at_timestamp":', 'utf8')
+    assert.equal(readVibeCatalog({ sourceVibeHome: dir }), null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a partial write after a good read keeps the last in-memory snapshot', () => {
+  resetVibeCatalogCache()
+  const now = farFuture()
+  const dir = makeVibeHome({
+    acct: {
+      stored_at_timestamp: now,
+      payload: { models: [{ id: 'kept-model', capabilities: { function_calling: true } }] },
+    },
+  })
+  try {
+    const first = readVibeCatalog({ sourceVibeHome: dir })
+    assert.ok(first.some((model) => model.id === 'kept-model'))
+    writeFileSync(join(dir, 'model_catalog_cache.json'), '{not json', 'utf8')
+    const second = readVibeCatalog({ sourceVibeHome: dir })
+    assert.ok(second.some((model) => model.id === 'kept-model'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('readVibeCatalog filters requires, non-mistral providers and non tool models', async () => {
+  resetVibeCatalogCache()
+  const now = farFuture()
+  const catalog = await withVibeHome(
+    {
+      acct: {
+        stored_at_timestamp: now,
+        payload: {
+          models: [
+            { id: 'keep-me', capabilities: { function_calling: true } },
+            { id: 'needs-something', requires: ['beta'], capabilities: { function_calling: true } },
+            { id: 'other-provider', provider: 'openai', capabilities: { function_calling: true } },
+            { id: 'no-tools', capabilities: { function_calling: false } },
+          ],
+        },
+      },
+    },
+    (dir) => readVibeCatalog({ sourceVibeHome: dir }),
+  )
+  assert.deepEqual(catalog.map((model) => model.id), ['keep-me'])
+})
+
+test('cached models map context, vision and reasoning into the OpenCode shape', async () => {
+  resetVibeCatalogCache()
+  const now = farFuture()
+  await withVibeHome(
+    {
+      acct: {
+        stored_at_timestamp: now,
+        payload: {
+          models: [
+            {
+              id: 'vision-reasoner',
+              max_context_length: 200_000,
+              capabilities: { function_calling: true, vision: true },
+              parameters: { reasoning: ['high', 'low'] },
+            },
+          ],
+        },
+      },
+    },
+    async (dir) => {
+      const models = await loadModels({
+        key: 'k',
+        keyType: 'vibe',
+        options: { fetch: async () => json({}, 500), sourceVibeHome: dir },
+      })
+      const model = models['vision-reasoner']
+      assert.ok(model)
+      assert.equal(model.attachment, true)
+      assert.equal(model.capabilities.input.image, true)
+      assert.equal(model.reasoning, true)
+      assert.equal(model.limit.context, vibeWindowOf(200_000).advertisedContext)
+    },
+  )
+})
+
+test('a live catalog win never consults the cache', async () => {
+  resetVibeCatalogCache()
+  const now = farFuture()
+  await withVibeHome(
+    {
+      acct: {
+        stored_at_timestamp: now,
+        payload: { models: [{ id: 'cached-only-model', capabilities: { function_calling: true } }] },
+      },
+    },
+    async (dir) => {
+      const models = await loadModels({
+        key: 'k',
+        keyType: 'vibe',
+        options: {
+          fetch: async () => json({ models: [{ id: 'live-model', max_context_length: 1_048_576 }] }),
+          sourceVibeHome: dir,
+        },
+      })
+      assert.ok(models['live-model'])
+      assert.equal(models['cached-only-model'], undefined)
+    },
+  )
+})
+
+test('readVibeCatalog returns null without a source home', () => {
+  resetVibeCatalogCache()
+  assert.equal(readVibeCatalog({}), null)
 })
