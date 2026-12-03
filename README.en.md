@@ -79,6 +79,8 @@ vibe-acp --version
 
 Both `vibe-acp` 3.1.5 and 3.2.0 are supported. 3.2.0 turns `PromptResponse.usage` into a per-turn delta; the bridge keeps its books on the cumulative streamed `_meta` and accepts either shape, so upgrading the CLI needs no config change.
 
+You do not have to install it by hand: when you click "Install" for this provider in Magpie, the plugin first downloads the **pinned (v3.2.0) official `vibe-acp` build, verifying its SHA-256 per platform**, and unpacks it into the plugin's own data dir (`~/.magpie-mistral-pool/vibe-acp/...`, never on your PATH). A checksum failure never unpacks or runs anything; only if the download fails does it fall back to `uv tool install`. A copy you installed yourself with `uv tool install`, or one set via `options.vibeAcpPath`, **always wins** — the self-installed copy is only the last resort.
+
 Select it in `plugins.json`:
 
 ```jsonc
@@ -171,6 +173,8 @@ The options below only matter in specific situations; put them in the same entry
 
 The whoami read is rooted at the console origin: a trailing `/v1` (or `/api/v1`) is stripped before `/api/vibe/whoami` is appended, so the plugin never requests `/v1/api/vibe/whoami`.
 
+Sign-in URLs are validated before use: the browser's `sign_in_url` must be the **same origin** as the console, and the poll URL must live under the console's `/api` path — otherwise the login is refused, so a token is never sent to a third-party domain. The same rule applies when you override `options.consoleBase`.
+
 ## Billing, and the two pools
 
 `GET /billing/subscription` and `GET /billing/budget` are read with the account's bearer key. `vibe_budget` is shown as **Monthly Vibe**, `api_budget` as **Platform API credits**; the pool the key actually bills to counts, the other is marked `aside`.
@@ -185,6 +189,8 @@ The whoami read is rooted at the console origin: a trailing `/v1` (or `/api/v1`)
 ## Models
 
 The account's live `GET /model-catalog?surface=vibe-code` wins; `GET /models` is the fallback, then the built-in Vibe-surface list. A Vibe (or unknown) key never sees `codestral`, `ministral` or `pixtral` (they route on the API surface); an API key sees them only with `options.includeApiSurface: true`.
+
+Since v0.2.6, when both live endpoints fail the plugin also reads the **Vibe CLI's own cached model catalog** (`<VIBE_HOME>/model_catalog_cache.json`: a per-account map, 30-day TTL, de-duplicated by id) as a **last resort**. It only replaces the static list, never overrides a live result, and is marked `fellBack` when used; a missing, half-written or corrupt cache silently falls back to the static list without breaking startup.
 
 ## Transport
 
@@ -310,6 +316,8 @@ through `ComSpec` (arguments with spaces or `; , =` metacharacters, and empty
 arguments, are quoted whole), and stops marking `signIn: "expired"` when only one
 billing endpoint fails.
 
+Since v0.2.6: the loopback MCP listener no longer crashes the host on a malformed request target (`//[`, `//%5B` and similar, which make `new URL` throw) — it answers `400` and stays up; a missing `vibe-acp` can be installed automatically from the pinned official build (see "Engine: acp"; a checksum failure never unpacks or runs, and an existing copy wins); sign-in URLs gain same-origin/path validation (see "Sign in"); and the model list gets one more Vibe-catalog-cache fallback when both live endpoints fail (see "Models"). `magpie.maxConcurrency` stays at 4 (the bridge's `maxSessions` is already 8) until real multi-window host data justifies aligning them.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -331,6 +339,7 @@ billing endpoint fails.
 - No User-Agent spoofing, no client fingerprint emulation, no multi-key rotation; accounts and rotation stay in Magpie's own features.
 - Outbound headers go through a whitelist, so unrelated host headers never leak upstream.
 - Only `billing` and `whoami` are read; no quota is cached locally.
+- The loopback MCP listener parses the URL before auth, so a malformed request target makes `new URL` throw; since v0.2.6 that is caught and answered with `400`, so any local process can no longer crash the host without a Bearer secret.
 - Each ACP child's runtime temp dir (`VIBE_HOME` / runner) is removed on exit, on error reset and on the next start (with `taskkill /T` as the Windows fallback and a sweep of orphaned dirs older than 24 h); the session storage root is keyed under `~/.magpie-mistral-pool/<keyId>/sessions` — it holds the CLI's own session records only, never credentials, and auto-rotates per `sessionRetentionDays` / `maxSavedSessions`.
 
 ## Tests
