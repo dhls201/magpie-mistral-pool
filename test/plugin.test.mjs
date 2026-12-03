@@ -1571,6 +1571,21 @@ test('createAutoFetch never reports a mid-stream ACP failure as served', async (
   assert.ok(!logs.some((line) => line.includes('served by vibe-acp')))
 })
 
+test('createAutoFetch clears the quota cooldown immediately for a non-streaming success', async () => {
+  // O-1: a complete (non-SSE) 2xx must clear the 402 cooldown at once, unlike a
+  // stream that only counts once it closes cleanly.
+  let succeeded = 0
+  const fetchAuto = autoFetchFor({
+    getBridge: () => ({ fetch: async () => new Response('acp', { status: 200 }) }),
+    onSuccess: () => { succeeded += 1 },
+  })
+  const response = await fetchAuto(CHAT_URL, { method: 'POST', body: autoBody('hi') })
+  assert.equal(response.status, 200)
+  assert.equal(succeeded, 1, 'a non-streaming 2xx clears the cooldown on hand-back')
+  assert.equal(await response.text(), 'acp')
+  assert.equal(succeeded, 1)
+})
+
 test('createRouteNotifier dedupes the route log per key, not globally', () => {
   const logs = []
   const noteRoute = _internal.createRouteNotifier((level, message) => logs.push(`${level}: ${message}`))
