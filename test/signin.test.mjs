@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { POLL_EVERY_MS, rateLimitWaitMs, readErrorInfo } from '../src/signin.mjs'
+import { POLL_EVERY_MS, rateLimitWaitMs, readErrorInfo, signInBaseOf, under } from '../src/signin.mjs'
 
 const retryAfter = (value) => ({
   headers: { get: (name) => (String(name).toLowerCase() === 'retry-after' ? value : null) },
@@ -59,6 +59,27 @@ test('readErrorInfo pulls a detail and error_code from a JSON body', async () =>
     await readErrorInfo({ text: async () => JSON.stringify({ detail: 'x', error_code: '9004' }) }),
     { errorCode: 9004, detail: 'x' },
   )
+})
+
+test('under accepts only a same-origin path beneath the base', () => {
+  assert.equal(under('https://console.mistral.ai/login?p=1', 'https://console.mistral.ai'), true)
+  assert.equal(under('https://evil.example/login', 'https://console.mistral.ai'), false)
+  assert.equal(under('http://console.mistral.ai/login', 'https://console.mistral.ai'), false)
+  assert.equal(under('https://console.mistral.ai:8443/login', 'https://console.mistral.ai'), false)
+  assert.equal(under('https://console.mistral.ai@evil.example/', 'https://console.mistral.ai'), false)
+  assert.equal(under('https://user:hunter2@console.mistral.ai/login', 'https://console.mistral.ai'), false)
+  assert.equal(under('https://console.mistral.ai/api/../evil', 'https://console.mistral.ai/api'), false)
+  assert.equal(under('https://console.mistral.ai/api/vibe/sign-in/p1/poll', 'https://console.mistral.ai/api'), true)
+  assert.equal(under('javascript:alert(1)', 'https://console.mistral.ai'), false)
+  assert.equal(under('not a url', 'https://console.mistral.ai'), false)
+})
+
+test('signInBaseOf treats a lone /api as the API base, not a console path', () => {
+  assert.equal(signInBaseOf('https://console.mistral.ai'), 'https://console.mistral.ai')
+  assert.equal(signInBaseOf('https://console.mistral.ai/api'), 'https://console.mistral.ai')
+  assert.equal(signInBaseOf('https://console.mistral.ai/api/v1'), 'https://console.mistral.ai')
+  assert.equal(signInBaseOf('https://console.mistral.ai/console'), 'https://console.mistral.ai/console')
+  assert.equal(under('https://console.mistral.ai/login', signInBaseOf('https://console.mistral.ai/api')), true)
 })
 
 test('readErrorInfo truncates a long detail to 200 chars', async () => {

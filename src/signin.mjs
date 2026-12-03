@@ -6,6 +6,8 @@
 // flow can be driven by a test without a socket.
 
 import { createHash, randomBytes } from 'node:crypto'
+import { posix } from 'node:path'
+import { originOf } from './core.mjs'
 
 export const POLL_EVERY_MS = 3_000
 const RATE_LIMIT_MAX_WAIT_MS = 30_000
@@ -94,6 +96,44 @@ export function signInHeaders(ctx, extra = {}) {
   return headers
 }
 
+// A sign-in URL that leaves the console origin can hand the user to an attacker
+// (phishing, token theft). Normalise `.`/`..` first so a path cannot climb out
+// of the base, then require the same scheme, host and a path under `base`.
+function normalizePath(pathname) {
+  let decoded = pathname
+  try {
+    decoded = decodeURIComponent(pathname)
+  } catch {
+    decoded = pathname
+  }
+  const normalized = posix.normalize(decoded)
+  return normalized.startsWith('/') ? normalized : `/${normalized}`
+}
+
+export function under(url, base) {
+  let target
+  let root
+  try {
+    target = new URL(String(url ?? ''))
+    root = new URL(String(base ?? ''))
+  } catch {
+    return false
+  }
+  if (target.username || target.password) return false
+  if (target.protocol !== root.protocol || target.host !== root.host) return false
+  const targetPath = normalizePath(target.pathname)
+  const basePath = normalizePath(root.pathname)
+  if (basePath === '/') return true
+  return targetPath === basePath || targetPath.startsWith(basePath.endsWith('/') ? basePath : `${basePath}/`)
+}
+
+// The console origin a sign-in page must live under. `originOf` strips the
+// `/api/v1` and `/v1` suffixes; a lone `/api` is the API base, not a console
+// path, so drop it too. Any other configured path is kept and narrows the check.
+export function signInBaseOf(consoleBase) {
+  return originOf(consoleBase).replace(/\/api$/i, '')
+}
+
 export async function startSignIn(ctx, signal) {
   const codeVerifier = newVerifier()
   const response = await ctx.fetch(`${ctx.consoleApi}/vibe/sign-in`, {
@@ -113,6 +153,15 @@ export async function startSignIn(ctx, signal) {
   const data = await response.json()
   if (!data?.process_id || !data?.sign_in_url || !data?.poll_url) {
     throw new Error('Mistral sign-in answered an unexpected payload')
+  }
+  const signInBase = signInBaseOf(ctx.consoleBase ?? ctx.consoleApi ?? '')
+  if (!under(data.sign_in_url, signInBase)) {
+    let origin = signInBase
+    try { origin = new URL(signInBase).origin } catch {}
+    throw new Error(`Mistral sign-in pointed outside ${origin}: it wasn't opened`)
+  }
+  if (!under(data.poll_url, ctx.consoleApi ?? signInBase)) {
+    throw new Error(`Mistral sign-in poll pointed outside ${ctx.consoleApi ?? signInBase}: it wasn't opened`)
   }
   return {
     process_id: data.process_id,

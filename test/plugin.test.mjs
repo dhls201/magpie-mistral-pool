@@ -40,7 +40,7 @@ function mockServer(state = {}) {
     if (url.pathname === '/api/vibe/sign-in') {
       return json({
         process_id: 'p1',
-        sign_in_url: 'https://console.test/login?p=1',
+        sign_in_url: 'http://mock.local/login?p=1',
         poll_url: 'http://mock.local/api/vibe/sign-in/p1/poll',
         expires_at: new Date(Date.now() + 60_000).toISOString(),
       })
@@ -294,7 +294,7 @@ test('browser sign-in runs start, poll, exchange and whoami', async () => {
   const oauth = hooks.auth.methods.find((method) => method.type === 'oauth')
   assert.ok(oauth)
   const started = await oauth.authorize()
-  assert.equal(started.url, 'https://console.test/login?p=1')
+  assert.equal(started.url, 'http://mock.local/login?p=1')
   assert.equal(started.method, 'auto')
   const result = await started.callback()
   assert.equal(result.type, 'success')

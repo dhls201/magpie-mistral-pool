@@ -192,6 +192,7 @@ export async function server(input = {}, options = {}) {
 
   const signInCtx = {
     fetch: httpFetch,
+    consoleBase,
     consoleApi: consoleApiOf({ consoleBase }),
     userAgent: signInAgent,
     pollEveryMs:
