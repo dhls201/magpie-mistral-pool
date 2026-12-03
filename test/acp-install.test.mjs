@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { test } from 'node:test'
-import { installVibeAcp, ownVibeAcpPath } from '../src/acp/install.mjs'
+import { installVibeAcp, ownVibeAcpPath, tarBinary, tarInvocation } from '../src/acp/install.mjs'
 
 // A minimal ustar entry: enough for the system tar (bsdtar/GNU tar) to unpack.
 function tarGz(entries) {
@@ -209,5 +209,25 @@ test('installVibeAcp replaces an existing copy without losing the directory', as
     assert.equal(readFileSync(exe, 'utf8'), 'new-binary')
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('runTar hands tar relative names so a Windows drive letter never reads as a host', () => {
+  // GNU tar treats the "C:" in an absolute Windows path as a remote host; the
+  // invocation must therefore pass names relative to the archive's own dir.
+  const dir = mkdtempSync(join(tmpdir(), 'magpie-tar-inv-'))
+  try {
+    const inv = tarInvocation(join(dir, '.download-abc-vibe-acp.tar.gz'), join(dir, '.unpack-abc'))
+    assert.equal(inv.args[1], '.download-abc-vibe-acp.tar.gz')
+    assert.equal(inv.args[3], '.unpack-abc')
+    assert.ok(!inv.args.join(' ').includes(':'), 'no drive colon in tar arguments')
+    if (process.platform === 'win32') {
+      const win = tarInvocation('C:\\Users\\x\\a.tar.gz', 'C:\\Users\\x\\out')
+      assert.deepEqual(win.args, ['-xf', 'a.tar.gz', '-C', 'out'])
+      assert.ok(!win.args.join(' ').includes(':'), win.args.join(' '))
+      assert.match(win.file, /tar(\.exe)?$/i)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })

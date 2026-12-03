@@ -7,7 +7,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { chmodSync, createWriteStream, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 
 // Pinned so a download is reproducible and its SHA-256 can be checked.
 export const VIBE_VERSION = '3.2.0'
@@ -96,11 +96,36 @@ async function downloadTo(url, file, { fetchImpl, signal, maxBytes, hash }) {
   return total
 }
 
+// GNU tar reads a Windows drive letter in an absolute path (`C:\...`) as a
+// remote host ("Cannot connect to C:"), so a bare `spawn('tar', ['-xf', 'C:\...'])`
+// breaks wherever Git's GNU tar sits ahead of System32's bsdtar on PATH. On win32,
+// prefer the system bsdtar (it also unpacks the release `.zip`); everywhere, hand
+// tar relative names from the archive's own directory so no argument ever holds a
+// colon. Both GNU tar and bsdtar accept the relative form.
+export function tarBinary(platform = process.platform) {
+  if (platform === 'win32') {
+    const root = process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows'
+    const system = join(root, 'System32', 'tar.exe')
+    if (existsSync(system)) return system
+  }
+  return 'tar'
+}
+
+export function tarInvocation(archive, dir, platform = process.platform) {
+  const cwd = dirname(archive)
+  return {
+    file: tarBinary(platform),
+    cwd,
+    args: ['-xf', relative(cwd, archive), '-C', relative(cwd, dir)],
+  }
+}
+
 function runTar(archive, dir, signal) {
   return new Promise((resolve, reject) => {
+    const { file, cwd, args } = tarInvocation(archive, dir)
     let child
     try {
-      child = spawn('tar', ['-xf', archive, '-C', dir], { windowsHide: true, signal, stdio: ['ignore', 'ignore', 'pipe'] })
+      child = spawn(file, args, { cwd, windowsHide: true, signal, stdio: ['ignore', 'ignore', 'pipe'] })
     } catch (error) {
       reject(error)
       return
