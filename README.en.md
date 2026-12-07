@@ -1,12 +1,49 @@
-# magpie-mistral-pool
-
-[![CI](https://github.com/zhuangzm/magpie-mistral-pool/actions/workflows/ci.yml/badge.svg)](https://github.com/zhuangzm/magpie-mistral-pool/actions/workflows/ci.yml)
+# Magpie Mistral Pool · Resident workers
 
 **[中文 → README.md](README.md)**
 
-Put a **Mistral account's Vibe allowance** behind [magpie](https://github.com/yetone/magpie). One plugin, three engines, `auto` by default: the official ACP path spends the plan's **$300 Vibe pool** first and falls back to an honest direct connection billed to the **$30 API pool** when that pool is spent or the CLI is missing.
+Use Mistral Vibe through Magpie's OpenAI Chat Completions endpoint. This fork's `resident` branch adds an optional pool of resident `vibe-acp` processes to upstream `v0.2.2`. The provider ID is `mistral-vibe`. [Magpie](https://github.com/yetone/magpie) · [Upstream project](https://github.com/zhuangzm/magpie-mistral-pool) · [MIT license](LICENSE)
 
-> Unofficial plugin, not affiliated with Mistral AI. No client fingerprint spoofing and no faked official User-Agent — the direct engine is an ordinary OpenAI-compatible provider.
+## Install with four workers
+
+Install the official CLI on the machine running Magpie. The pool requires ACP `session/close` and has been tested with Vibe `3.2.0`. If that version is already installed, check it with `vibe-acp --version`.
+
+```sh
+uv tool install --python 3.14 'mistral-vibe==3.2.0'
+vibe-acp --version
+```
+
+This example prewarms four DeepSeek high workers per account. It selects the `acp` engine to use the Vibe allowance.
+
+```sh
+magpie plugin add github:dhls201/magpie-mistral-pool
+magpie plugin options github:dhls201/magpie-mistral-pool '{"engine":"acp","processPoolSize":4,"prewarmModel":"deepseek-v4-1-flash-1017","prewarmEffort":"high","sessionTtlMs":1800000,"processQueueMs":120000,"toolResultTtlMs":300000,"processStartMs":60000,"sessionOpenMs":60000}'
+magpie plugin use github:dhls201/magpie-mistral-pool mistral-vibe
+```
+
+Existing `mistral-vibe` accounts can carry over. On first install, sign in with `magpie plugin login mistral-vibe`. Run `magpie plugin list` to verify the selected provider and `magpie models` to check for `mistral-vibe/deepseek-v4-1-flash-1017`. Send streaming requests with `reasoning_effort: "high"` to match the prewarmed profile. If the Magpie service cannot find the CLI on its `PATH`, set `vibeAcpPath` to the executable's absolute path.
+
+## How the pool works
+
+- When the plugin loads the model catalog for a signed-in account, it starts workers and creates an empty ACP session on each. Warmup sends no inference requests. Each process handles one conversation at a time and stays running while idle.
+- Each conversation has its own ACP session, MCP endpoint, and credentials for that endpoint. A worker closes its old session before switching conversations. Returning conversations prefer their previous worker and rebuild from client-supplied history if that session has been evicted.
+- When the pool fills, new requests wait in arrival order inside the plugin. A conversation awaiting a tool result keeps its worker. Its continuation can use that worker as soon as it reaches the plugin. Magpie has a separate concurrency queue, so a continuation can still wait at the gateway if queued requests hold all gateway slots.
+- The pool replaces workers that exit unexpectedly or fail to settle after cancellation. Requests with a different model or reasoning effort can trigger a cold start.
+- Leaving `processPoolSize` unset or setting it to `0` uses on-demand session processes. Resident workers use memory while idle to reduce CLI startup time. End-to-end first-text latency still depends on input size, queueing and the upstream response. Each active account has its own pool.
+
+### Pool options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `processPoolSize` | `0` | Worker limit per account. A positive integer enables the pool. |
+| `prewarmModel` | `defaultModel` or `mistral-medium-latest` | Model to prewarm |
+| `prewarmEffort` | `high` | Reasoning effort to prewarm |
+| `processQueueMs` | `120000` | Maximum wait for an available worker inside the plugin |
+| `toolResultTtlMs` | `300000` | Maximum wait for a client tool result |
+| `processStartMs` | `20000` | Timeout for ACP `initialize` |
+| `sessionOpenMs` | `25000` | Timeout for ACP `session/new` |
+
+All durations are in milliseconds. `sessionTtlMs` expires idle conversations while keeping their workers available for reuse. The installation example sets it to 30 minutes and allows 60 seconds each for initialization and session creation.
 
 ## The three engines
 
@@ -16,7 +53,7 @@ Put a **Mistral account's Vibe allowance** behind [magpie](https://github.com/ye
 | `acp` | the official `vibe-acp` child (ACP plus a loopback MCP bridge) | the official product path, counted against the **$300 Monthly Vibe allowance** |
 | `direct` | the plugin itself, over OpenAI Chat Completions | from 2026-12-01, calls from non-Mistral products count against the **$30 Platform API allowance** |
 
-All three expose the same Vibe-surface model list and show both pools on the usage card. The plugin does stamp its own responses with `x-magpie-engine: acp` or `direct`, but **the Magpie gateway rebuilds responses and drops that header** — clients only ever see `x-magpie-model` and `x-magpie-provider`. To find out which pool paid for a turn, read `app.log`: a line matching `engine auto: ... using Platform API credits` means the request fell back to the **$30 Platform API credits**; without it the turn ran on the `vibe-acp` **$300 Vibe pool**. With the panel's "Log ACP debug output" toggle (`acp_debug`) on, a successful ACP turn also logs `engine auto: served by vibe-acp`. Cross-check the deltas on the two usage-card pools to confirm.
+All three expose the same Vibe-surface model list and show both pools on the usage card. The Magpie gateway returns `x-magpie-model` and `x-magpie-provider` to identify the route. For a chat request in `auto` mode, `engine auto: ... using Platform API credits` in `app.log` marks a direct fallback. With ACP debug logging (`acp_debug`) enabled, `engine auto: served by vibe-acp` marks the ACP route. Check the usage card for changes to each balance.
 
 Provider id: `mistral-vibe`, independent of Magpie's built-in `mistral` API-key provider.
 
@@ -28,9 +65,9 @@ The same plugin can be loaded twice, each entry with its own id:
 
 ```jsonc
 [
-  { "spec": "github:zhuangzm/magpie-mistral-pool",
+  { "spec": "github:dhls201/magpie-mistral-pool",
     "options": { "engine": "acp" } },
-  { "spec": "github:zhuangzm/magpie-mistral-pool",
+  { "spec": "github:dhls201/magpie-mistral-pool",
     "options": { "engine": "direct", "providerId": "mistral-vibe-api" } }
 ]
 ```
@@ -41,25 +78,12 @@ In the plugin list both entries render the package name from `package.json`, **M
 
 Reload the plugin host (or restart Magpie) after changing `engine` / `providerId`; a running UI can keep the old provider object cached.
 
-## Install
-
-Pick one:
+## Install from a local checkout
 
 ```sh
-# 1) GitHub
-magpie plugin add github:zhuangzm/magpie-mistral-pool
-
-# 2) local folder (when editing the code)
-magpie plugin add <path-to-this-repo>
-
-# 3) npm package (optional, not published yet; see docs/publish.md)
-# magpie plugin add @solary/magpie-mistral-pool
-```
-
-Then sign in:
-
-```sh
-magpie plugin login mistral-vibe
+git clone https://github.com/dhls201/magpie-mistral-pool.git
+cd magpie-mistral-pool
+magpie plugin add "$PWD"
 ```
 
 ## Engine: acp (official CLI, $300 Vibe pool)
@@ -75,7 +99,7 @@ Select it in `plugins.json`:
 
 ```jsonc
 {
-  "spec": "github:zhuangzm/magpie-mistral-pool",
+  "spec": "github:dhls201/magpie-mistral-pool",
   "options": { "engine": "acp" }
 }
 ```
@@ -84,7 +108,7 @@ The provider is then named **Mistral Vibe (ACP · $300)**. The proxy follows the
 
 How the bridge works:
 
-- One `vibe-acp` child per conversation, each with an isolated temporary `VIBE_HOME` and its own `config.toml`. The session storage root is pinned per API key (default `~/.magpie-mistral-pool/<keyId>/sessions`, see the next bullet).
+- On-demand mode starts a `vibe-acp` child per conversation. With the pool enabled, sessions reuse resident processes. Each process has its own temporary `VIBE_HOME` and `config.toml`, and the session storage root is pinned per account (default `~/.magpie-mistral-pool/<keyId>/sessions`).
 - Prefix cache ([#1](https://github.com/zhuangzm/magpie-mistral-pool/issues/1)): `vibe-acp` embeds the plugin paths derived from the session storage root in the system prompt, so a random root rotates the prefix hash and misses Mistral's prompt cache on every new child. The plugin pins `save_dir` by key hash and derives the bridge's MCP server name the same way, keeping both identical across children; set `options.sessionsDir` to use your own location — it acts as a base directory and the actual root is derived per key as `<base>/<keyId>/sessions`, so multiple accounts never share it (changing it rotates the prefix once, as expected).
 - Magpie's tools are exposed through a loopback Streamable-HTTP MCP server. Tool calls return to Magpie as normal OpenAI `tool_calls`; the next `role: tool` message is fed back into the same ACP session.
 - Built-in Vibe tools (for example `bash`) are rejected. Only `run_typescript`, `search_tool_functions` and the session's own MCP tools are allowed.

@@ -1,14 +1,50 @@
-# magpie-mistral-pool
-
-[![CI](https://github.com/zhuangzm/magpie-mistral-pool/actions/workflows/ci.yml/badge.svg)](https://github.com/zhuangzm/magpie-mistral-pool/actions/workflows/ci.yml)
+# Magpie Mistral Pool · 常驻进程版
 
 **[English → README.en.md](README.en.md)**
 
-把 **Mistral 账号的 Vibe 额度**接进 [magpie](https://github.com/yetone/magpie)。同一个插件提供三种引擎，默认 `auto`：先走官方 ACP 消耗套餐的 **$300 Vibe 池**，用尽或本机不可用时自动回落到诚实直连的 **$30 API 池**。
+把 Mistral Vibe 接入 Magpie，提供 OpenAI Chat Completions 接口。此 fork 的 `resident` 分支基于上游 `v0.2.2`，增加了可选的 `vibe-acp` 常驻进程池。插件 provider ID 为 `mistral-vibe`。[Magpie](https://github.com/yetone/magpie) · [上游项目](https://github.com/zhuangzm/magpie-mistral-pool) · [MIT 许可证](LICENSE)
 
-> 非官方插件，与 Mistral AI 无隶属关系。不伪造客户端指纹、不模拟官方客户端 User-Agent——直连引擎就是一个规矩的 OpenAI 兼容 provider。
+## 安装四进程版
 
-## 两个引擎的差别
+在运行 Magpie 的机器上安装支持 ACP `session/close` 的官方 CLI。进程池已用 Vibe `3.2.0` 验证。已有该版本可直接检查 `vibe-acp --version`。
+
+```sh
+uv tool install --python 3.14 'mistral-vibe==3.2.0'
+vibe-acp --version
+```
+
+以下示例为每个账号预热四个 DeepSeek high 进程，选择 `acp` 引擎，以 Vibe 额度处理请求。
+
+```sh
+magpie plugin add github:dhls201/magpie-mistral-pool
+magpie plugin options github:dhls201/magpie-mistral-pool '{"engine":"acp","processPoolSize":4,"prewarmModel":"deepseek-v4-1-flash-1017","prewarmEffort":"high","sessionTtlMs":1800000,"processQueueMs":120000,"toolResultTtlMs":300000,"processStartMs":60000,"sessionOpenMs":60000}'
+magpie plugin use github:dhls201/magpie-mistral-pool mistral-vibe
+```
+
+已有 `mistral-vibe` 登录的账号可以继续使用。首次安装时运行 `magpie plugin login mistral-vibe` 登录。通过 `magpie plugin list` 确认 provider 归属，再用 `magpie models` 确认出现 `mistral-vibe/deepseek-v4-1-flash-1017`。发起流式请求时使用 `reasoning_effort: "high"`，与预热档位匹配。服务进程的 `PATH` 找不到 CLI 时，将 `vibeAcpPath` 配为该机器上的绝对路径。
+
+## 进程池行为
+
+- 插件加载已登录账号的模型目录时，启动进程并创建空 ACP 会话完成预热。这一步不发送推理请求。每个进程一次处理一段对话，空闲时继续驻留。
+- 每段对话有独立的 ACP 会话、MCP 地址和鉴权。切换对话前关闭旧会话，同一对话优先复用原进程。槽位被其他对话复用后，旧对话按客户端提交的历史重建。
+- 池满时，新请求在插件内部按到达顺序等待。工具调用等待结果时仍占用原进程，续接到达插件后可直接使用该进程。Magpie 网关有自己的并发队列，槽位被排队请求占满时，工具续接仍可能在网关等待。
+- 进程异常退出或取消后未及时收尾时，进程池会补齐。请求改用不同模型或推理档位时，对应进程可能冷启动。
+- 省略 `processPoolSize` 或设为 `0`，使用按需启动的会话模式。常驻模式以空闲内存换取较少的 CLI 冷启动等待，整体首字仍受上下文、并发排队和上游响应影响。每个活跃账号拥有独立进程池。
+
+### 常驻池选项
+
+| 选项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `processPoolSize` | `0` | 每账号进程上限，正整数启用常驻池 |
+| `prewarmModel` | `defaultModel` 或 `mistral-medium-latest` | 预热模型 |
+| `prewarmEffort` | `high` | 预热推理档位 |
+| `processQueueMs` | `120000` | 插件内部等待空闲进程的上限 |
+| `toolResultTtlMs` | `300000` | 等待客户端工具结果的上限 |
+| `processStartMs` | `20000` | ACP `initialize` 的超时 |
+| `sessionOpenMs` | `25000` | ACP `session/new` 的超时 |
+
+时间单位均为毫秒。`sessionTtlMs` 控制空闲会话的回收，池中进程仍可用于下一段对话。上述安装示例把会话时限设为 30 分钟，并为初始化和创建会话各留出 60 秒。
+## 三种引擎
 
 | 引擎 | 请求由谁发出 | 扣哪本账 |
 | --- | --- | --- |
@@ -16,7 +52,7 @@
 | `acp` | 官方 `vibe-acp` 子进程（ACP + 本机 MCP 回桥） | 官方产品路径，计 **$300 Monthly Vibe 额度** |
 | `direct` | 插件自己，走 OpenAI Chat Completions | 2026-12-01 起，非 Mistral 产品的调用计 **$30 Platform API 额度** |
 
-三者暴露同一份 Vibe surface 模型表，并在用量卡里同时展示计划的两本账。插件确实会在自己返回的响应上标注 `x-magpie-engine: acp`\|`direct`，**但经 Magpie 网关调用时这个头会被网关重建丢弃**——客户端只看得到 `x-magpie-model` 与 `x-magpie-provider`。想确认某轮是谁付的钱，看 `app.log`：出现 `engine auto: ... using Platform API credits` 就是回落到 **$30 Platform API 额度**，没有这行就是 `vibe-acp` 的 **$300 Vibe 池**；面板里打开「输出 ACP 调试日志」（`acp_debug`）后，走 ACP 成功还会多打一条 `engine auto: served by vibe-acp`。再配合用量卡两本账的增量即可交叉确认。
+三者暴露同一份 Vibe surface 模型表，并在用量卡里展示两本账。Magpie 网关通过 `x-magpie-model` 和 `x-magpie-provider` 标识路由。对 `auto` 模式的对话请求，`app.log` 中的 `engine auto: ... using Platform API credits` 表示走了直连回落。打开「输出 ACP 调试日志」（`acp_debug`）后，`engine auto: served by vibe-acp` 表示走了 ACP 路由。实际扣费可查看用量卡的增量。
 
 Provider id：`mistral-vibe`，与 Magpie 内置的 `mistral` API key provider 相互独立。
 
@@ -26,9 +62,9 @@ Provider id：`mistral-vibe`，与 Magpie 内置的 `mistral` API key provider �
 
 ```jsonc
 [
-  { "spec": "github:zhuangzm/magpie-mistral-pool",
+  { "spec": "github:dhls201/magpie-mistral-pool",
     "options": { "engine": "acp" } },
-  { "spec": "github:zhuangzm/magpie-mistral-pool",
+  { "spec": "github:dhls201/magpie-mistral-pool",
     "options": { "engine": "direct", "providerId": "mistral-vibe-api" } }
 ]
 ```
@@ -39,25 +75,12 @@ Provider id：`mistral-vibe`，与 Magpie 内置的 `mistral` API key provider �
 
 改完 `engine` / `providerId` 后要重载插件宿主（或重启 Magpie），运行中的 UI 可能还缓存着旧的 provider 对象。
 
-## 安装
-
-三种方式任选其一：
+## 本地开发安装
 
 ```sh
-# 1) GitHub
-magpie plugin add github:zhuangzm/magpie-mistral-pool
-
-# 2) 本地目录（改代码时用）
-magpie plugin add <本仓库路径>
-
-# 3) npm 包（可选，尚未发布；流程见 docs/publish.md）
-# magpie plugin add @solary/magpie-mistral-pool
-```
-
-然后登录：
-
-```sh
-magpie plugin login mistral-vibe
+git clone https://github.com/dhls201/magpie-mistral-pool.git
+cd magpie-mistral-pool
+magpie plugin add "$PWD"
 ```
 
 ## 引擎 acp：官方 CLI（$300 Vibe 池）
@@ -73,7 +96,7 @@ vibe-acp --version
 
 ```jsonc
 {
-  "spec": "github:zhuangzm/magpie-mistral-pool",
+  "spec": "github:dhls201/magpie-mistral-pool",
   "options": { "engine": "acp" }
 }
 ```
@@ -82,7 +105,7 @@ vibe-acp --version
 
 桥接怎么做的：
 
-- 每个会话一个 `vibe-acp` 子进程，各自独立的临时 `VIBE_HOME` 与 `config.toml`；会话存储根则按 API key 固定（默认 `~/.magpie-mistral-pool/<keyId>/sessions`，见下一条）。
+- 按需模式为每个会话启动一个 `vibe-acp` 子进程。启用常驻池时，会话复用池中的进程。每个进程拥有独立的临时 `VIBE_HOME` 和 `config.toml`，会话存储根按账号固定（默认 `~/.magpie-mistral-pool/<keyId>/sessions`）。
 - 前缀缓存（[#1](https://github.com/zhuangzm/magpie-mistral-pool/issues/1)）：`vibe-acp` 会把会话存储根派生出的插件路径写进系统提示词，随机路径会让每个新子进程的前缀哈希都变、prompt cache 全 miss。插件按 key 哈希固定 `save_dir`，桥的 MCP server 名同样按 key 派生，跨子进程完全一致；想换成自己的位置就填 `options.sessionsDir`，它是基目录，实际存储根按 key 派生为 `<基目录>/<keyId>/sessions`，多账号互不混用（改了它缓存前缀会换一次，属预期）。
 - Magpie 的工具通过回环 Streamable-HTTP MCP server 暴露给 ACP；工具调用以普通 OpenAI `tool_calls` 回到 Magpie，下一条 `role: tool` 消息送回同一个 ACP 会话。
 - 内置 Vibe 工具（例如 `bash`）一律拒绝，只放行 `run_typescript`、`search_tool_functions` 与会话自身的 MCP 工具。
@@ -311,3 +334,5 @@ CI（`.github/workflows/ci.yml`）在 ubuntu / windows / macos × node 20/22/24 
 
 MIT，见 [LICENSE](LICENSE)。Mistral、Vibe 等名称与商标归 Mistral AI 所有。
 
+
+服务器版本 0.2.2-local.2 增加 `processStartMs` 和 `sessionOpenMs` 可选等待上限。默认仍为 20 秒和 25 秒，dr 使用 60 秒以适应单核 CPU。dr 已验证 Vibe 3.1.5。

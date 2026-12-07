@@ -62,7 +62,7 @@ export function createBridgePool({
       const now = Date.now()
       for (const [key, bridge] of [...bridges.entries()]) {
         const live = bridge.stats?.live ?? 0
-        if (!isBridgeBusy(bridge) && live === 0 && now - (bridge.lastUsed ?? 0) > bridgeTtlMs) {
+        if (!bridge.processPool && !isBridgeBusy(bridge) && live === 0 && now - (bridge.lastUsed ?? 0) > bridgeTtlMs) {
           evictBridge(key)
         }
       }

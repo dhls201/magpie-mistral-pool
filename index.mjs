@@ -580,6 +580,9 @@ export async function server(input = {}, options = {}) {
         const key = keyOf(auth)
         if (!key) return provider?.models ?? markFallback(cloneStaticModels())
         const info = await keyInfoOf(key, signal)
+        if (engine !== 'direct' && options.processPoolSize > 0 && info.keyType !== 'api') {
+          void acpFor(key).warmup().catch(error => log('warn', `ACP worker warmup failed: ${error.code || error.name}`))
+        }
         return loadModels({ key, keyType: info.keyType, signal, options: modelOptions() })
       },
     },

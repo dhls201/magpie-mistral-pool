@@ -1,4 +1,5 @@
-// The bridge itself: one vibe-acp child per conversation, the loopback MCP
+// The bridge itself: resident workers when configured, otherwise one ACP
+// child per conversation. The loopback MCP
 // server that exposes the client tools, and the prompt pump that parks on a
 // tool call so Magpie can run it. The state machines and the error mapping live
 // in turn.mjs, the process and temp-directory bookkeeping in cleanup.mjs.
@@ -10,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { JsonRpcPeer } from './jsonrpc.mjs'
 import { McpBridge } from './mcp.mjs'
+import { AcpProcessPool } from './process-pool.mjs'
 import {
   buildChildEnv,
   cmdShimArgv,
@@ -94,6 +96,27 @@ export class AcpBridge {
       listTools: (tenantKey) => this.#listTools(tenantKey),
       callTool: (request) => this.#callTool(request),
     }, { log })
+    const processPoolSize = Number(options.processPoolSize)
+    if (Number.isInteger(processPoolSize) && processPoolSize > 0) {
+      this.processPool = new AcpProcessPool({
+        size: processPoolSize, apiKey, options, serverName: this.serverName,
+        sessionsDir: this.sessionsDir, log,
+        onUpdate: (conv, method, params) => {
+          if (method === 'session/update' && conv.turn) conv.turn.onUpdate(params?.update)
+        },
+        onRequest: (conv, method, params) => this.#permission(conv, method, params),
+        onEvict: conv => this.#clearPooledConversation(conv),
+        onLost: (conv, error) => {
+          const turn = conv.turn
+          this.#clearPooledConversation(conv, true)
+          if (turn) {
+            for (const call of turn.calls.values()) call.result.resolve({ content: [{ type: 'text', text: 'ACP worker stopped.' }], isError: true })
+            turn.pendingCalls.clear()
+            turn.fail(error)
+          }
+        },
+      })
+    }
     this.sweeper = setInterval(() => this.#sweep(), 60_000)
     this.sweeper.unref?.()
     registerLive(this)
@@ -105,6 +128,7 @@ export class AcpBridge {
       live: [...this.conversations.values()].filter((conv) => conv.alive).length,
       activeRequests: this.activeRequests,
       lastUsed: this.lastUsed,
+      ...(this.processPool ? { pool: this.processPool.stats } : {}),
     }
   }
 
@@ -132,9 +156,16 @@ export class AcpBridge {
   async dispose() {
     clearInterval(this.sweeper)
     unregisterLive(this)
-    for (const conv of [...this.conversations.values()]) this.#reset(conv)
+    if (this.processPool) await this.processPool.close()
+    else for (const conv of [...this.conversations.values()]) this.#reset(conv)
     this.conversations.clear()
     await this.bridge.close().catch(() => undefined)
+  }
+
+  async warmup() {
+    if (!this.processPool) return
+    await this.bridge.start()
+    return this.processPool.warmup()
   }
 
   /**
@@ -173,14 +204,27 @@ export class AcpBridge {
     const effort = resolveEffort(request.effort, spec.thinkingLevels)
     const split = splitSystem(request.messages)
     const key = this.#conversationKey(headers, split.system, split.messages, request.tools)
-    const release = await this.#acquire(key, signal)
+    const unlock = await this.#acquire(key, signal)
     let conv
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      if (conv) {
+        conv.requestActive = false
+        conv.lastUsed = Date.now()
+      }
+      this.lastUsed = Date.now()
+      this.processPool?.release(conv)
+      unlock()
+    }
     try {
       conv = this.conversations.get(key)
       if (!conv) {
         conv = new Conversation(key, randomBytes(6).toString('hex'))
         this.conversations.set(key, conv)
       }
+      conv.requestActive = true
       conv.lastUsed = Date.now()
 
       const fingerprint = createHash('sha256').update(JSON.stringify({
@@ -193,6 +237,7 @@ export class AcpBridge {
       if (conv.turn?.pendingCalls.size > 0) {
         const same = conv.fingerprint === fingerprint && conv.alive && conv.sessionId
         if (same && historyPrefixIntact(conv.knownDigests, split.messages) && this.#deliverToolResults(conv, split.messages)) {
+          if (this.processPool) await this.processPool.acquire(conv, { model, effort }, signal)
           conv.prevDigests = conv.knownDigests
           conv.knownDigests = split.messages.map(digestMessage)
           return await this.#response(conv, conv.turn, request, { signal, release })
@@ -215,9 +260,15 @@ export class AcpBridge {
         }
       }
 
+      if (this.processPool) await this.processPool.acquire(conv, { model, effort }, signal)
+
       let plan = this.#planPrompt(conv, fingerprint, split.messages)
       if (plan.rebuild || !conv.alive) {
-        this.#reset(conv)
+        if (!this.processPool) this.#reset(conv)
+        else if (conv.alive) {
+          this.#reset(conv)
+          await this.processPool.acquire(conv, { model, effort }, signal)
+        }
         await this.#open(conv, { model, effort, tools: request.tools, signal })
         plan = { rebuild: true, ...trailingSplit(split.messages) }
         conv.fingerprint = fingerprint
@@ -261,7 +312,6 @@ export class AcpBridge {
       this.#prompt(conv, turn, blocks)
       return await this.#response(conv, turn, request, { signal, release, awaitFirst: true })
     } catch (error) {
-      release()
       if (conv) {
         if (this.#isFatal(error)) {
           this.#reset(conv)
@@ -272,6 +322,7 @@ export class AcpBridge {
           this.#abandonTurn(conv, conv.turn, 'The request failed; the session stays warm for a retry.')
         }
       }
+      release()
       throw mapError(error)
     }
   }
@@ -396,6 +447,25 @@ export class AcpBridge {
   }
 
   async #open(conv, { model, effort, tools, signal }) {
+    if (this.processPool) {
+      const worker = conv.worker
+      if (!worker) throw new AcpError('ACP worker lease missing', 'ACP_CLOSED', 502)
+      await this.bridge.start()
+      const tenantKey = randomBytes(12).toString('hex')
+      const secret = this.bridge.mountSession(tenantKey)
+      conv.serverName = this.serverName
+      conv.tenantKey = tenantKey
+      conv.tools = tools
+      await this.processPool.openSession(worker, conv, tools.length > 0 ? [{
+        type: 'http', name: this.serverName,
+        url: `${this.bridge.url}/${tenantKey}`,
+        headers: [{ name: 'Authorization', value: `Bearer ${secret}` }],
+      }] : [], signal)
+      conv.model = model
+      conv.effort = effort
+      conv.alive = true
+      return
+    }
     throwIfAborted(signal)
     const maxSessions = Number(this.options.maxSessions) > 0 ? Number(this.options.maxSessions) : DEFAULT_MAX_SESSIONS
     if (this.#liveCount() >= maxSessions && !this.#evictIdle()) {
@@ -521,7 +591,10 @@ export class AcpBridge {
       (result) => turn.done(result),
       (error) => turn.fail(error),
     ).finally(() => {
-      if (conv.activePrompt === pending) conv.activePrompt = undefined
+      if (conv.activePrompt === pending) {
+        conv.activePrompt = undefined
+        this.processPool?.release(conv)
+      }
     })
     conv.activePrompt = pending
   }
@@ -568,6 +641,7 @@ export class AcpBridge {
     }
     conv.turn = undefined
     conv.knownDigests = conv.prevDigests
+    this.processPool?.release(conv)
   }
 
   #permission(conv, method, params) {
@@ -678,19 +752,16 @@ export class AcpBridge {
     if (awaitFirst) {
       const first = await this.#nextEvent(turn, signal, this.#firstOutputMs())
       if (first.kind === 'error') {
-        release()
         if (this.#isFatal(first.error)) this.#reset(conv)
         else this.#abandonTurn(conv, turn, 'The request failed; the session stays warm for a retry.')
         throw mapError(first.error)
       }
       if (first.kind === 'done' && !turn.produced) {
-        release()
         this.#abandonTurn(conv, turn, 'The ACP turn ended without output')
         throw new AcpError('Mistral Vibe ACP ended the turn without output', 'EMPTY_RESPONSE', 502)
       }
       if (!request.stream) {
         const collected = await this.#collect(conv, turn, first, signal)
-        release()
         if (collected.error) {
           if (this.#isFatal(collected.error)) this.#reset(conv)
           else this.#abandonTurn(conv, turn, 'The request failed; the session stays warm for a retry.')
@@ -698,6 +769,7 @@ export class AcpBridge {
         }
         if (collected.park) {
           conv.turn = turn
+          release()
           return jsonResponse(completion({
             id,
             model,
@@ -709,6 +781,7 @@ export class AcpBridge {
           }))
         }
         conv.turn = undefined
+        release()
         return jsonResponse(completion({
           id,
           model,
@@ -734,7 +807,6 @@ export class AcpBridge {
     }
     if (!request.stream) {
       const collected = await this.#collect(conv, turn, undefined, signal)
-      release()
       if (collected.error) {
         if (this.#isFatal(collected.error)) this.#reset(conv)
         else this.#abandonTurn(conv, turn, 'The request failed; the session stays warm for a retry.')
@@ -742,6 +814,7 @@ export class AcpBridge {
       }
       if (collected.park) {
         conv.turn = turn
+        release()
         return jsonResponse(completion({
           id,
           model,
@@ -753,6 +826,7 @@ export class AcpBridge {
         }))
       }
       conv.turn = undefined
+      release()
       return jsonResponse(completion({
         id,
         model,
@@ -924,6 +998,10 @@ export class AcpBridge {
   }
 
   #reset(conv) {
+    if (this.processPool) {
+      this.processPool.detach(conv)
+      return
+    }
     conv.turn?.abandon('The ACP session was reset.')
     conv.turn = undefined
     conv.activePrompt = undefined
@@ -957,10 +1035,32 @@ export class AcpBridge {
     }
   }
 
+  #clearPooledConversation(conv, failed = false) {
+    if (conv.tenantKey) this.bridge.revokeSession(conv.tenantKey)
+    if (!failed) conv.turn?.abandon('The ACP session was released.')
+    conv.turn = undefined
+    conv.activePrompt = undefined
+    conv.alive = false
+    conv.opening = false
+    conv.worker = undefined
+    conv.child = undefined
+    conv.peer = undefined
+    conv.runnerDir = undefined
+    conv.sessionId = undefined
+    conv.tenantKey = undefined
+    conv.serverName = undefined
+    conv.fingerprint = undefined
+    conv.knownDigests = undefined
+    conv.prevDigests = undefined
+    conv.reportedUsage = { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, steps: -1 }
+    conv.tools = []
+  }
+
   #sweep() {
     const ttl = Number(this.options.sessionTtlMs) > 0 ? Number(this.options.sessionTtlMs) : DEFAULT_SESSION_TTL_MS
     const now = Date.now()
     for (const [key, conv] of this.conversations) {
+      if (conv.requestActive || conv.activePrompt) continue
       if (conv.turn?.pendingCalls.size > 0) continue
       if (conv.turn && !conv.turn.settled && !conv.turn.finished) continue
       if (now - conv.lastUsed > ttl) {

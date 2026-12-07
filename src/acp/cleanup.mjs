@@ -18,6 +18,7 @@ export function installExitHook() {
   exitHook = true
   process.once('exit', () => {
     for (const bridge of live) {
+      bridge.processPool?.stopNow()
       for (const conv of bridge.conversations.values()) {
         killTree(conv.child, { force: true })
         removeRunnerDir(conv.runnerDir)
@@ -41,6 +42,7 @@ export function removeRunnerDir(dir) {
 export function liveRunnerDirs() {
   const dirs = new Set()
   for (const bridge of live) {
+    for (const worker of bridge.processPool?.workers ?? []) if (worker.root) dirs.add(worker.root)
     for (const conv of bridge.conversations.values()) {
       if (conv.runnerDir) dirs.add(conv.runnerDir)
     }
